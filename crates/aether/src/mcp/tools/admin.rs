@@ -1,8 +1,11 @@
+use aether_store::NodeStore;
 use rmcp::{
-    handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router,
+    handler::server::{tool::RequestState, wrapper::Parameters},
+    model::{CallToolResponse, CallToolResult, ErrorData, RequestMetaObject},
+    tool, tool_router,
 };
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::access_groups::{self, Action};
@@ -17,7 +20,7 @@ use super::super::output::{
     SettingStatusOutput, SettingsGetOutput,
 };
 use super::super::support::{
-    AuditField, audit_item, no_node, refused, tool_error, tool_result, tool_success,
+    AuditField, audit_item, no_node, refused, tool_error, tool_success,
     tool_success_value,
 };
 
@@ -29,7 +32,7 @@ pub struct AuditArguments {
     pub fields: Vec<AuditField>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeArguments {
     pub change: ChangeRequest,
@@ -50,7 +53,7 @@ pub struct GroupMemberArguments {
     pub endpoint_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyUpdateArguments {
     /// Existing absolute folder for new empty task folders.
@@ -161,12 +164,23 @@ impl McpServer {
             idempotent_hint = false,
             open_world_hint = false,
         ),
-        description = "Validate or save task policy limits and the task folder root. Omitted fields keep their values. A new task folder root or a higher limit waits for the owner's confirmation in the admin UI. Saved changes take effect after a node restart."
+        description = "Validate or save task policy limits and the task folder root. Omitted fields keep their values. A new task folder root or a higher limit waits for the owner's confirmation on the Advanced page. MCP clients with URL elicitation receive that page link. Saved changes take effect after a node restart."
     )]
     async fn settings_update_policy(
         &self,
         Parameters(arguments): Parameters<PolicyUpdateArguments>,
-    ) -> CallToolResult {
+        request_state: RequestState,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResponse, ErrorData> {
+        use super::super::elicitation::{
+            advanced_pending_url, digest_of, err_response, ok_response,
+            opened_retry_state, seal_state, url_elicitation, url_mode,
+        };
+
+        const KIND: &str = "policy_update";
+        const TOOL: &str = "aether.settings.update_policy";
+        const POLICY_ID: &str = "policy";
+
         let data_dir = self.data_dir.as_path();
         if arguments.workspace.is_none()
             && arguments.max_context_tokens.is_none()
@@ -175,41 +189,130 @@ impl McpServer {
             && arguments.queue_per_peer.is_none()
             && arguments.running_tasks.is_none()
         {
-            return tool_error("give at least one policy field");
+            return err_response("give at least one policy field");
         }
         match crate::policy::policy_settings(data_dir) {
             Ok(Some(_)) => {}
-            Ok(None) => return tool_error("start the node once to create its policy"),
-            Err(_) => return tool_error("the node policy is unavailable"),
+            Ok(None) => {
+                return err_response("start the node once to create its policy");
+            }
+            Err(_) => return err_response("the node policy is unavailable"),
         }
-        match self.ask(&Request::UpdatePolicy {
-            workspace: arguments.workspace,
+        let digest = digest_of(&arguments)?;
+        let RequestState(retry_state) = request_state;
+        if let Some(state) = retry_state
+            && let Some(opened) = opened_retry_state(
+                data_dir,
+                TOOL,
+                &digest,
+                RequestState(Some(state)),
+                KIND,
+            )?
+        {
+            let store = NodeStore::in_dir(data_dir).map_err(|_| {
+                ErrorData::internal_error("the node policy is unavailable", None)
+            })?;
+            if opened.item_id != POLICY_ID {
+                return err_response("requestState does not match this tool call");
+            }
+            let active = store.pending_changes().is_ok_and(|changes| {
+                changes.iter().any(|change| change.id == POLICY_ID)
+            });
+            if store.pending_change_ignoring_expiry(POLICY_ID).is_ok() {
+                if active {
+                    return ok_response(tool_success_value(&PolicyUpdateOutput {
+                        status: "pending".to_owned(),
+                        restart_required: false,
+                        next: Some(
+                            "The owner confirms this change on the Advanced page."
+                                .to_owned(),
+                        ),
+                    }));
+                }
+                return ok_response(tool_success_value(&PolicyUpdateOutput {
+                    status: "expired".to_owned(),
+                    restart_required: false,
+                    next: Some(
+                        "The pending policy change expired on the Advanced page."
+                            .to_owned(),
+                    ),
+                }));
+            }
+            if policy_matches_arguments(data_dir, &arguments) {
+                return ok_response(tool_success_value(&PolicyUpdateOutput {
+                    status: "saved".to_owned(),
+                    restart_required: true,
+                    next: None,
+                }));
+            }
+            return ok_response(tool_success_value(&PolicyUpdateOutput {
+                status: "cancelled".to_owned(),
+                restart_required: false,
+                next: Some(
+                    "The pending policy change was removed on the Advanced page."
+                        .to_owned(),
+                ),
+            }));
+        }
+        let response = self.ask(&Request::UpdatePolicy {
+            workspace: arguments.workspace.clone(),
             max_context_tokens: arguments.max_context_tokens,
             max_seconds: arguments.max_seconds,
             queue_global: arguments.queue_global,
             queue_per_peer: arguments.queue_per_peer,
             running_tasks: arguments.running_tasks,
             dry_run: arguments.dry_run,
-        }) {
-            Ok(Response::Validated) => tool_success_value(&PolicyUpdateOutput {
-                status: "validated".to_owned(),
-                restart_required: false,
-                next: None,
-            }),
-            Ok(Response::Applied) => tool_success_value(&PolicyUpdateOutput {
-                status: "saved".to_owned(),
-                restart_required: true,
-                next: None,
-            }),
-            Ok(Response::Pending) => tool_success_value(&PolicyUpdateOutput {
-                status: "pending".to_owned(),
-                restart_required: false,
-                next: Some(
-                    "The owner confirms this change on the Advanced page.".to_owned(),
-                ),
-            }),
-            Ok(Response::Error { code }) => refused("the policy change", &code),
-            _ => tool_error("administration service is unavailable"),
+        });
+        match response {
+            Ok(Response::Validated) => {
+                ok_response(tool_success_value(&PolicyUpdateOutput {
+                    status: "validated".to_owned(),
+                    restart_required: false,
+                    next: None,
+                }))
+            }
+            Ok(Response::Applied) => {
+                ok_response(tool_success_value(&PolicyUpdateOutput {
+                    status: "saved".to_owned(),
+                    restart_required: true,
+                    next: None,
+                }))
+            }
+            Ok(Response::Pending) => {
+                let pending = tool_success_value(&PolicyUpdateOutput {
+                    status: "pending".to_owned(),
+                    restart_required: false,
+                    next: Some(
+                        "The owner confirms this change on the Advanced page."
+                            .to_owned(),
+                    ),
+                });
+                if url_mode(&meta)
+                    && !arguments.dry_run
+                    && let (Some(url), Ok(sealed)) = (
+                        advanced_pending_url(data_dir),
+                        seal_state(
+                            data_dir,
+                            TOOL,
+                            &digest,
+                            KIND,
+                            POLICY_ID,
+                            digest.clone(),
+                        ),
+                    )
+                {
+                    return Ok(url_elicitation(
+                        "Confirm this policy change on the Advanced page.",
+                        url,
+                        sealed,
+                    ));
+                }
+                ok_response(pending)
+            }
+            Ok(Response::Error { code }) => {
+                ok_response(refused("the policy change", &code))
+            }
+            _ => err_response("administration service is unavailable"),
         }
     }
 
@@ -654,13 +757,88 @@ impl McpServer {
             idempotent_hint = false,
             open_world_hint = false,
         ),
-        description = "Validate or apply one typed administration change."
+        description = "Validate or apply one typed administration change. A high-risk change waits for the owner's confirmation on the Advanced page. MCP clients with URL elicitation receive that page link."
     )]
     async fn change(
         &self,
         Parameters(arguments): Parameters<ChangeArguments>,
-    ) -> CallToolResult {
-        tool_result(self.change_request(arguments.change, arguments.dry_run))
+        request_state: RequestState,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResponse, ErrorData> {
+        use super::super::elicitation::{
+            advanced_pending_url, digest_of, err_response, ok_response,
+            opened_retry_state, seal_state, url_elicitation, url_mode,
+        };
+
+        const KIND: &str = "admin_change";
+        const TOOL: &str = "aether.change";
+
+        let data_dir = self.data_dir.as_path();
+        let digest = digest_of(&arguments)?;
+        let change_id = arguments.change.id().to_owned();
+        let RequestState(retry_state) = request_state;
+        if let Some(state) = retry_state
+            && let Some(opened) = opened_retry_state(
+                data_dir,
+                TOOL,
+                &digest,
+                RequestState(Some(state)),
+                KIND,
+            )?
+        {
+            if opened.item_id != change_id {
+                return err_response("requestState does not match this tool call");
+            }
+            let store = NodeStore::in_dir(data_dir).map_err(|_| {
+                ErrorData::internal_error("administration service is unavailable", None)
+            })?;
+            let active = store.pending_changes().is_ok_and(|changes| {
+                changes.iter().any(|change| change.id == change_id)
+            });
+            if store.pending_change_ignoring_expiry(&change_id).is_ok() {
+                if active {
+                    return ok_response(tool_success("pending local confirmation"));
+                }
+                return ok_response(tool_error(
+                    "the pending change expired on the Advanced page",
+                ));
+            }
+            if change_confirmed(data_dir, &arguments.change) {
+                return ok_response(tool_success("applied"));
+            }
+            return ok_response(tool_error(
+                "the pending change was removed on the Advanced page",
+            ));
+        }
+        match self.change_request(arguments.change, arguments.dry_run) {
+            Ok("validated") => ok_response(tool_success("validated")),
+            Ok("applied") => ok_response(tool_success("applied")),
+            Ok("pending local confirmation") => {
+                if url_mode(&meta)
+                    && !arguments.dry_run
+                    && let (Some(url), Ok(sealed)) = (
+                        advanced_pending_url(data_dir),
+                        seal_state(
+                            data_dir,
+                            TOOL,
+                            &digest,
+                            KIND,
+                            &change_id,
+                            digest.clone(),
+                        ),
+                    )
+                {
+                    return Ok(url_elicitation(
+                        "Confirm this administration change on the Advanced page.",
+                        url,
+                        sealed,
+                    ));
+                }
+                ok_response(tool_success("pending local confirmation"))
+            }
+            Ok(message) => ok_response(tool_success(message)),
+            Err(message) => err_response(message),
+        }
     }
     #[tool(
         name = "aether.settings.set_hub",
@@ -702,13 +880,82 @@ impl McpServer {
     }
 }
 
+fn change_confirmed(data_dir: &std::path::Path, change: &ChangeRequest) -> bool {
+    let Ok(store) = NodeStore::in_dir(data_dir) else {
+        return false;
+    };
+    match change {
+        ChangeRequest::Workspace { path, .. } => store
+            .current_workspace()
+            .ok()
+            .flatten()
+            .is_some_and(|workspace| workspace == *path),
+        ChangeRequest::Grant { id, grant } => {
+            let encoded = crate::identity::encode_grant(grant).unwrap_or_default();
+            store
+                .applied_change(aether_store::ChangeKind::Grant, id)
+                .ok()
+                .flatten()
+                .is_some_and(|value| value == encoded)
+        }
+        ChangeRequest::Directory { id, url } => store
+            .applied_change(aether_store::ChangeKind::Directory, id)
+            .ok()
+            .flatten()
+            .is_some_and(|value| value == *url),
+        ChangeRequest::Capability { id, capability } => store
+            .applied_change(aether_store::ChangeKind::Capability, id)
+            .ok()
+            .flatten()
+            .is_some_and(|value| value == *capability),
+        ChangeRequest::Limit { id, limit } => store
+            .applied_change(aether_store::ChangeKind::Limit, id.as_str())
+            .ok()
+            .flatten()
+            .is_some_and(|value| value == limit.to_string()),
+        ChangeRequest::Policy { .. } => false,
+    }
+}
+
+fn policy_matches_arguments(
+    data_dir: &std::path::Path,
+    arguments: &PolicyUpdateArguments,
+) -> bool {
+    let Ok(Some(saved)) = crate::policy::policy_settings(data_dir) else {
+        return false;
+    };
+    let mut expected = saved.clone();
+    if let Some(workspace) = &arguments.workspace {
+        expected.workspace = workspace.clone().into();
+    }
+    if let Some(value) = arguments.max_context_tokens {
+        expected.max_context_tokens = value;
+    }
+    if let Some(value) = arguments.max_seconds {
+        expected.max_seconds = value;
+    }
+    if let Some(value) = arguments.queue_global {
+        expected.queue.set(aether_core::limits::QueueLimitId::Global, value);
+    }
+    if let Some(value) = arguments.queue_per_peer {
+        expected.queue.set(aether_core::limits::QueueLimitId::PerPeer, value);
+    }
+    if let Some(value) = arguments.running_tasks {
+        expected.queue.set(aether_core::limits::QueueLimitId::Running, value);
+    }
+    saved == expected
+}
+
 #[cfg(test)]
 mod tests {
 
     use std::sync::Arc;
 
     use aether_store::NodeStore;
-    use rmcp::handler::server::wrapper::Parameters;
+    use rmcp::{
+        handler::server::{tool::RequestState, wrapper::Parameters},
+        model::{CallToolResponse, RequestMetaObject},
+    };
 
     use crate::mcp::McpServer;
     use crate::mcp::support::AuditField;
@@ -727,6 +974,32 @@ mod tests {
     };
 
     use super::super::test_support::*;
+
+    async fn call_policy(
+        server: &McpServer,
+        arguments: Parameters<PolicyUpdateArguments>,
+    ) -> rmcp::model::CallToolResult {
+        complete_tool_result(
+            server
+                .settings_update_policy(
+                    arguments,
+                    RequestState(None),
+                    RequestMetaObject::default(),
+                )
+                .await,
+        )
+    }
+
+    async fn call_change(
+        server: &McpServer,
+        arguments: Parameters<ChangeArguments>,
+    ) -> rmcp::model::CallToolResult {
+        complete_tool_result(
+            server
+                .change(arguments, RequestState(None), RequestMetaObject::default())
+                .await,
+        )
+    }
 
     #[tokio::test]
     async fn group_tools_use_the_nodes_data_directory() {
@@ -775,7 +1048,7 @@ mod tests {
             running_tasks: None,
             dry_run: true,
         };
-        let validated = server.settings_update_policy(Parameters(request)).await;
+        let validated = call_policy(&server, Parameters(request)).await;
         assert_eq!(validated.is_error, Some(false), "{}", decode_text(&validated));
         assert_eq!(
             crate::policy::policy_settings(&data_dir)
@@ -784,8 +1057,9 @@ mod tests {
                 .max_seconds,
             120
         );
-        let saved = server
-            .settings_update_policy(Parameters(PolicyUpdateArguments {
+        let saved = call_policy(
+            &server,
+            Parameters(PolicyUpdateArguments {
                 workspace: None,
                 max_context_tokens: None,
                 max_seconds: Some(75),
@@ -793,8 +1067,9 @@ mod tests {
                 queue_per_peer: None,
                 running_tasks: None,
                 dry_run: false,
-            }))
-            .await;
+            }),
+        )
+        .await;
         assert_eq!(saved.is_error, Some(false));
         assert_eq!(decode(&saved)["restartRequired"], true);
         let settings = crate::policy::policy_settings(&data_dir)
@@ -805,8 +1080,9 @@ mod tests {
         // A higher limit or another task folder root waits for the owner.
         let other = directory.path().join("other");
         std::fs::create_dir(&other).expect("folder must create");
-        let raised = server
-            .settings_update_policy(Parameters(PolicyUpdateArguments {
+        let raised = call_policy(
+            &server,
+            Parameters(PolicyUpdateArguments {
                 workspace: Some(other.display().to_string()),
                 max_context_tokens: None,
                 max_seconds: Some(76),
@@ -814,8 +1090,9 @@ mod tests {
                 queue_per_peer: None,
                 running_tasks: None,
                 dry_run: false,
-            }))
-            .await;
+            }),
+        )
+        .await;
         assert_eq!(raised.is_error, Some(false), "{}", decode_text(&raised));
         assert_eq!(decode(&raised)["status"], "pending");
         let saved = || {
@@ -995,16 +1272,19 @@ mod tests {
         let socket = crate::data_dir::DataDir::new(directory.path()).admin_socket();
         let administration = shared_in(directory.path());
         start(&socket, administration.clone()).expect("socket must start");
-        let response =
-            McpServer::new(socket.clone(), directory.path().to_path_buf(), None, false)
-                .change(Parameters(ChangeArguments {
-                    change: ChangeRequest::Workspace {
-                        id: "workspace".to_owned(),
-                        path: "project".to_owned(),
-                    },
-                    dry_run: false,
-                }))
-                .await;
+        let server =
+            McpServer::new(socket.clone(), directory.path().to_path_buf(), None, false);
+        let response = call_change(
+            &server,
+            Parameters(ChangeArguments {
+                change: ChangeRequest::Workspace {
+                    id: "workspace".to_owned(),
+                    path: "project".to_owned(),
+                },
+                dry_run: false,
+            }),
+        )
+        .await;
         assert_eq!(response.is_error, Some(false));
         administration
             .lock()
@@ -1032,16 +1312,19 @@ mod tests {
         // socket, exactly as a caller connecting over MCP would. It is
         // high-risk, so it lands pending, not applied — an MCP caller
         // cannot lower a change's risk class by confirming its own request.
-        let workspace_response =
-            McpServer::new(socket.clone(), directory.path().to_path_buf(), None, false)
-                .change(Parameters(ChangeArguments {
-                    change: ChangeRequest::Workspace {
-                        id: "workspace".to_owned(),
-                        path: "project".to_owned(),
-                    },
-                    dry_run: false,
-                }))
-                .await;
+        let server =
+            McpServer::new(socket.clone(), directory.path().to_path_buf(), None, false);
+        let workspace_response = call_change(
+            &server,
+            Parameters(ChangeArguments {
+                change: ChangeRequest::Workspace {
+                    id: "workspace".to_owned(),
+                    path: "project".to_owned(),
+                },
+                dry_run: false,
+            }),
+        )
+        .await;
         assert_eq!(workspace_response.is_error, Some(false));
         assert!(node.calls().is_empty());
 
@@ -1057,16 +1340,17 @@ mod tests {
 
         // Queuing and confirming the grant change only after the workspace
         // change fully applied (rather than queuing both up front) matters:
-        let grant_response =
-            McpServer::new(socket.clone(), directory.path().to_path_buf(), None, false)
-                .change(Parameters(ChangeArguments {
-                    change: {
-                        let grant = crate::admin::peer_grant();
-                        ChangeRequest::Grant { id: grant.id.as_str().to_owned(), grant }
-                    },
-                    dry_run: false,
-                }))
-                .await;
+        let grant_response = call_change(
+            &server,
+            Parameters(ChangeArguments {
+                change: {
+                    let grant = crate::admin::peer_grant();
+                    ChangeRequest::Grant { id: grant.id.as_str().to_owned(), grant }
+                },
+                dry_run: false,
+            }),
+        )
+        .await;
         assert_eq!(grant_response.is_error, Some(false));
         assert_eq!(node.calls(), ["workspace workspace project"]);
         administration
@@ -1091,17 +1375,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn policy_update_url_elicitation_points_at_advanced_pending() {
+        use rmcp::model::CallToolResponse;
+
+        use crate::mcp::elicitation::url_client_capabilities;
+
+        let directory = tempfile::tempdir().expect("directory must create");
+        let data_dir = directory.path().join("node");
+        crate::node_builder::load_or_create_service(
+            &directory.path().join("missing-policy.json"),
+            &data_dir,
+            "codex".into(),
+            None,
+        )
+        .expect("first policy must create");
+        let server = served(&data_dir, shared_in(&data_dir));
+        let other = directory.path().join("other");
+        std::fs::create_dir(&other).expect("folder must create");
+        let response = server
+            .settings_update_policy(
+                Parameters(PolicyUpdateArguments {
+                    workspace: Some(other.display().to_string()),
+                    max_context_tokens: None,
+                    max_seconds: None,
+                    queue_global: None,
+                    queue_per_peer: None,
+                    running_tasks: None,
+                    dry_run: false,
+                }),
+                RequestState(None),
+                url_client_capabilities(),
+            )
+            .await
+            .expect("call must run");
+        let CallToolResponse::InputRequired(required) = response else {
+            panic!("url client must get input required");
+        };
+        let url = required
+            .input_requests
+            .as_ref()
+            .and_then(|requests| requests.get("aether_confirm"))
+            .and_then(|request| serde_json::to_value(request).ok())
+            .and_then(|value| value["params"]["url"].as_str().map(str::to_owned))
+            .expect("url elicitation must carry a url");
+        assert_eq!(url, "https://127.0.0.1:3000/advanced#pending");
+    }
+
+    #[tokio::test]
+    async fn policy_update_retry_after_ui_confirmation_returns_saved() {
+        use crate::mcp::elicitation::url_client_capabilities;
+
+        let directory = tempfile::tempdir().expect("directory must create");
+        let data_dir = directory.path().join("node");
+        crate::node_builder::load_or_create_service(
+            &directory.path().join("missing-policy.json"),
+            &data_dir,
+            "codex".into(),
+            None,
+        )
+        .expect("first policy must create");
+        let administration = shared_in(&data_dir);
+        let server = served(&data_dir, administration.clone());
+        let other = directory.path().join("other");
+        std::fs::create_dir(&other).expect("folder must create");
+        let meta = url_client_capabilities();
+        let CallToolResponse::InputRequired(required) = server
+            .settings_update_policy(
+                Parameters(PolicyUpdateArguments {
+                    workspace: Some(other.display().to_string()),
+                    max_context_tokens: None,
+                    max_seconds: Some(76),
+                    queue_global: Some(2),
+                    queue_per_peer: None,
+                    running_tasks: None,
+                    dry_run: false,
+                }),
+                RequestState(None),
+                meta.clone(),
+            )
+            .await
+            .expect("first call must run")
+        else {
+            panic!("first call must elicit");
+        };
+        let request_state =
+            required.request_state.clone().expect("state must be sealed");
+        administration
+            .lock()
+            .expect("administration must lock")
+            .confirm_ui("policy")
+            .expect("owner must confirm");
+        let saved = complete_tool_result(
+            server
+                .settings_update_policy(
+                    Parameters(PolicyUpdateArguments {
+                        workspace: Some(other.display().to_string()),
+                        max_context_tokens: None,
+                        max_seconds: Some(76),
+                        queue_global: Some(2),
+                        queue_per_peer: None,
+                        running_tasks: None,
+                        dry_run: false,
+                    }),
+                    RequestState(Some(request_state)),
+                    meta,
+                )
+                .await,
+        );
+        assert_eq!(decode(&saved)["status"], "saved");
+    }
+
+    #[tokio::test]
     async fn high_risk_change_needs_ui_confirmation() {
         let directory = tempfile::tempdir().expect("directory must create");
-        let response = served(directory.path(), shared_in(directory.path()))
-            .change(Parameters(ChangeArguments {
+        let server = served(directory.path(), shared_in(directory.path()));
+        let response = call_change(
+            &server,
+            Parameters(ChangeArguments {
                 change: ChangeRequest::Workspace {
                     id: "workspace".to_owned(),
                     path: "project".to_owned(),
                 },
                 dry_run: false,
-            }))
-            .await;
+            }),
+        )
+        .await;
         assert_eq!(response.is_error, Some(false));
         assert_eq!(
             response.content[0].as_text().map(|text| &text.text),

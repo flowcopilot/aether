@@ -38,7 +38,7 @@ uuid = { version = "1.26.0", features = ["v4"] }
 usage-rs = "7.1.4"
 rcgen = "0.14.10"
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "query", "rustls"] }
-rmcp = { version = "3.9", features = ["transport-io"] }
+rmcp = { version = "3.9", features = ["transport-io", "request-state"] }
 rustls = "0.23.46"
 schemars = "1.2.2"
 topcoat = { version = "0.10.0", features = ["tower", "ui", "tailwind", "sse"] }

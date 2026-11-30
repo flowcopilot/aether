@@ -1,11 +1,29 @@
 use std::sync::{Arc, atomic::Ordering};
 
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{
+    handler::server::wrapper::Parameters,
+    model::{CallToolResponse, ErrorData},
+};
 
 use super::caller::SendArguments;
 use super::hub::AccessRequestArguments;
 use crate::admin_socket::start;
 use crate::mcp::McpServer;
+
+pub(super) fn complete_tool_result(
+    answer: Result<CallToolResponse, ErrorData>,
+) -> rmcp::model::CallToolResult {
+    match answer.expect("tool must run") {
+        CallToolResponse::Complete(result) => result,
+        CallToolResponse::InputRequired(result) => {
+            panic!("unexpected input required: {result:?}");
+        }
+        CallToolResponse::Task(result) => {
+            panic!("unexpected task response: {result:?}");
+        }
+        _ => panic!("unexpected call tool response"),
+    }
+}
 
 pub(super) async fn call_tool_at(
     client_writer: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -121,7 +139,13 @@ pub(super) fn served(
     directory: &std::path::Path,
     administration: crate::admin::SharedAdministration,
 ) -> McpServer {
-    let socket = crate::data_dir::DataDir::new(directory).admin_socket();
+    let data_dir = crate::data_dir::DataDir::new(directory);
+    let _ = data_dir.endpoint_key();
+    let _ = data_dir.issuer_key();
+    data_dir
+        .write_admin_page_url("https://127.0.0.1:3000/")
+        .expect("the admin page URL must write");
+    let socket = data_dir.admin_socket();
     start(&socket, administration).expect("socket must start");
     McpServer::new(socket, directory.to_path_buf(), None, false)
 }
