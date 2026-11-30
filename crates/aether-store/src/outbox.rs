@@ -19,6 +19,8 @@ pub enum SentState {
     Failed,
     /// The node gave up: the agent was not reachable, or access ended.
     NotDelivered,
+    /// The caller stopped the task before it ended on the host.
+    Cancelled,
 }
 
 aether_core::named!(SentState {
@@ -27,6 +29,7 @@ aether_core::named!(SentState {
     Answered => "answered",
     Failed => "failed",
     NotDelivered => "not_delivered",
+    Cancelled => "cancelled",
 });
 
 sql_named!(SentState);
@@ -368,6 +371,20 @@ impl NodeStore {
             [before],
         )?)
     }
+
+    /// Ends the sent task `task_id` as `cancelled` when it still waits or
+    /// works. An ended task keeps its state.
+    pub fn cancel_sent_task(
+        &self,
+        task_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = self.connection.execute_cached(
+            &format!("UPDATE sent_tasks SET state=?3, updated_at=?2, finished_at=?2, next_attempt_at=?2, lease_until=NULL WHERE task_id=?1 AND {ACTIVE}", ACTIVE = ACTIVE.as_str()),
+            params![task_id, now, SentState::Cancelled],
+        )?;
+        Ok(changed == 1)
+    }
 }
 
 #[cfg(test)]
@@ -589,6 +606,82 @@ mod tests {
     }
 
     #[test]
+    fn migration_twenty_keeps_sent_task_rows() {
+        let database = path("sent-migration-020");
+        let mut connection = Connection::open(&database).expect("database must open");
+        migrate(&mut connection, &NODE_MIGRATIONS[..19])
+            .expect("migrations through 019");
+        connection
+            .execute("INSERT INTO configuration(key,value) VALUES('kept','yes')", [])
+            .expect("configuration must insert");
+        drop(connection);
+        let store = NodeStore::open(&database).expect("migration 020 must apply");
+        assert_eq!(store.configuration("kept").as_deref(), Ok("yes"));
+        store
+            .insert_sent_task(&sent("task", "endpoint", 10))
+            .expect("sent task must insert");
+        assert_eq!(
+            store.sent_task("task").expect("read").map(|task| task.state),
+            Some(SentState::Waiting)
+        );
+    }
+
+    #[test]
+    fn cancel_sent_task_moves_waiting_or_working_to_cancelled() {
+        let (store, _) = sent_store("sent-cancel");
+        store.insert_sent_task(&sent("waiting", "endpoint", 10)).expect("insert");
+        store.insert_sent_task(&sent("working", "endpoint", 11)).expect("insert");
+        store
+            .record_sent_attempt(
+                "working",
+                None,
+                &SentAttempt {
+                    state: SentState::Working,
+                    reason: None,
+                    host_state: None,
+                    answer: None,
+                    last_event_sequence: 1,
+                    next_attempt_at: 20,
+                },
+                20,
+            )
+            .expect("record");
+        store.insert_sent_task(&sent("answered", "endpoint", 12)).expect("insert");
+        store.record_sent_attempt("answered", None, &answered(30), 30).expect("record");
+        assert!(store.cancel_sent_task("waiting", 40).expect("cancel"));
+        assert!(store.cancel_sent_task("working", 41).expect("cancel"));
+        assert!(!store.cancel_sent_task("answered", 42).expect("cancel"));
+        assert_eq!(
+            store.sent_task("waiting").expect("read").map(|task| task.state),
+            Some(SentState::Cancelled)
+        );
+        assert_eq!(
+            store.sent_task("working").expect("read").map(|task| task.state),
+            Some(SentState::Cancelled)
+        );
+        assert_eq!(
+            store.sent_task("answered").expect("read").map(|task| task.state),
+            Some(SentState::Answered)
+        );
+    }
+
+    #[test]
+    fn record_sent_attempt_does_not_overwrite_cancelled() {
+        let (store, _) = sent_store("sent-cancel-stale");
+        store.insert_sent_task(&sent("task", "endpoint", 10)).expect("insert");
+        assert!(store.cancel_sent_task("task", 15).expect("cancel"));
+        assert!(
+            !store
+                .record_sent_attempt("task", None, &answered(20), 20)
+                .expect("record")
+        );
+        assert_eq!(
+            store.sent_task("task").expect("read").map(|task| task.state),
+            Some(SentState::Cancelled)
+        );
+    }
+
+    #[test]
     fn sent_state_names_stay_the_same() {
         for (state, name, active) in [
             (SentState::Waiting, "waiting", true),
@@ -596,6 +689,7 @@ mod tests {
             (SentState::Answered, "answered", false),
             (SentState::Failed, "failed", false),
             (SentState::NotDelivered, "not_delivered", false),
+            (SentState::Cancelled, "cancelled", false),
         ] {
             assert_eq!(state.as_str(), name);
             assert_eq!(SentState::parse(name), Some(state));

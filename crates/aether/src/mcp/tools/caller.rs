@@ -10,8 +10,6 @@ use uuid::Uuid;
 
 use aether_store::{NodeStore, SentState};
 
-use crate::outbox;
-
 use super::super::output::{
     AgentsFindOutput, AgentsListOutput, InboxListOutput, PeopleFindOutput,
 };
@@ -74,9 +72,8 @@ pub struct PeopleFindArguments {
     pub query: String,
 }
 use super::super::{
-    Contacts, ENDED_HINT, MAX_TASK_TEXT, McpServer, READY_HINT, Wake, card_json,
-    find_error, found_agent, found_person, hub_people, parse_cursor, sent_result,
-    within_find_wait,
+    Contacts, ENDED_HINT, McpServer, READY_HINT, Wake, card_json, find_error,
+    found_agent, found_person, hub_people, parse_cursor, sent_result, within_find_wait,
 };
 
 #[tool_router(router = caller_tool_router, vis = "pub(crate)")]
@@ -91,7 +88,7 @@ impl McpServer {
             idempotent_hint = true,
             open_world_hint = false,
         ),
-        description = "Cancel one local Aether task by its UUID."
+        description = "Cancel a task that this node runs for someone else, by its UUID."
     )]
     async fn cancel(
         &self,
@@ -276,23 +273,21 @@ impl McpServer {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Send one task to an agent from aether.agents.list. It waits up to 20 s. Then it returns the answer (status answered, the text in untrusted.answer), an error (status failed or not_delivered), or status waiting with a task ID: read the answer later with aether.inbox.read."
+        description = "Send one task to an agent from aether.agents.list. Without the MCP Tasks extension it waits up to 20 s and returns the answer, an error, or status waiting with a task ID (read later with aether.inbox.read). With the Tasks extension it returns a task handle at once; poll tasks/get for the result or use tasks/cancel to stop a task you sent."
     )]
     async fn task_send(
         &self,
         Parameters(arguments): Parameters<SendArguments>,
     ) -> CallToolResult {
         let data_dir = self.data_dir.as_path();
-        if arguments.text.trim().is_empty() || arguments.text.len() > MAX_TASK_TEXT {
-            return tool_error("aether.task.send text must be from 1 to 16384 bytes");
-        }
-        let now = aether_core::time::unix_timestamp(std::time::SystemTime::now())
-            .unwrap_or(0);
-        let task =
-            match outbox::enqueue(data_dir, &arguments.agent, &arguments.text, now) {
-                Ok(task) => task,
-                Err(error) => return tool_error(error.to_string()),
-            };
+        let task = match crate::mcp::enqueue_task_send(
+            data_dir,
+            &arguments.agent,
+            &arguments.text,
+        ) {
+            Ok(task) => task,
+            Err(error) => return tool_error(error),
+        };
         let wake = self.wake_node().await;
         // Only when no node runs does this process try the task itself. An
         // old node does not send it: the task waits for a restart.
@@ -320,7 +315,7 @@ impl McpServer {
             idempotent_hint = true,
             open_world_hint = false,
         ),
-        description = "List the tasks that this computer sent, newest first: each task ID, agent, status (waiting, working, answered, failed, not_delivered), times, and whether its answer was read. No answer text; read it with aether.inbox.read."
+        description = "List the tasks that this computer sent, newest first: each task ID, agent, status (waiting, working, answered, failed, not_delivered, cancelled), times, and whether its answer was read. No answer text; read it with aether.inbox.read."
     )]
     async fn inbox_list(
         &self,
@@ -336,7 +331,7 @@ impl McpServer {
             Some(Some(state)) => Some(state),
             Some(None) => {
                 return tool_error(
-                    "status must be waiting, working, answered, failed or not_delivered",
+                    "status must be waiting, working, answered, failed, not_delivered or cancelled",
                 );
             }
         };
@@ -420,7 +415,7 @@ impl McpServer {
 #[cfg(test)]
 mod tests {
 
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use aether_store::NodeStore;
     use rmcp::handler::server::wrapper::Parameters;
@@ -433,8 +428,42 @@ mod tests {
     };
 
     use crate::admin::test_support::{FakeNode, shared_in};
+    use crate::{
+        direct::InvitationBundle,
+        outbox::Courier,
+        transport::{Frame, Link, TransportError},
+    };
 
     use super::super::test_support::*;
+
+    #[derive(Default)]
+    struct RecordingCourier {
+        requests: std::sync::Mutex<Vec<Frame>>,
+    }
+
+    impl RecordingCourier {
+        fn requests(&self) -> Vec<Frame> {
+            self.requests.lock().expect("requests must lock").clone()
+        }
+    }
+
+    impl Courier for RecordingCourier {
+        fn exchange<'a>(
+            &'a self,
+            _bundle: &'a InvitationBundle,
+            _link: &'a mut Link,
+            request: Frame,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<Frame>, TransportError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.requests.lock().expect("requests must lock").push(request);
+            Box::pin(async { Err(TransportError::Timeout) })
+        }
+    }
 
     fn agents_find_arguments(query: &str) -> Parameters<AgentsFindArguments> {
         Parameters(AgentsFindArguments { query: query.to_owned(), limit: None })
@@ -898,6 +927,205 @@ mod tests {
             .await;
         assert_eq!(response.is_error, Some(false));
         assert_eq!(node.calls(), ["cancel 00000000-0000-4000-8000-000000000001"]);
+    }
+
+    #[tokio::test]
+    async fn tasks_get_reports_completed_answer_failed_and_unknown() {
+        use rmcp::model::{GetTaskParams, TaskStatus};
+
+        let (_host, caller) = caller();
+        let now = aether_core::time::unix_timestamp(std::time::SystemTime::now())
+            .expect("time");
+        let waiting = crate::outbox::enqueue(caller.path(), "tudor", "one", now)
+            .expect("enqueue");
+        let answered = crate::outbox::enqueue(
+            caller.path(),
+            "tudor",
+            "two",
+            now.saturating_add(1),
+        )
+        .expect("enqueue");
+        let failed = crate::outbox::enqueue(
+            caller.path(),
+            "tudor",
+            "three",
+            now.saturating_add(2),
+        )
+        .expect("enqueue");
+        let host_cancelled = crate::outbox::enqueue(
+            caller.path(),
+            "tudor",
+            "four",
+            now.saturating_add(3),
+        )
+        .expect("enqueue");
+        let caller_cancelled = crate::outbox::enqueue(
+            caller.path(),
+            "tudor",
+            "five",
+            now.saturating_add(4),
+        )
+        .expect("enqueue");
+        NodeStore::in_dir(caller.path())
+            .expect("store")
+            .record_sent_attempt(
+                &answered.task_id,
+                None,
+                &aether_store::SentAttempt {
+                    state: aether_store::SentState::Answered,
+                    reason: None,
+                    host_state: None,
+                    answer: Some("done".to_owned()),
+                    last_event_sequence: 1,
+                    next_attempt_at: now,
+                },
+                now,
+            )
+            .expect("record");
+        NodeStore::in_dir(caller.path())
+            .expect("store")
+            .record_sent_attempt(
+                &failed.task_id,
+                None,
+                &aether_store::SentAttempt {
+                    state: aether_store::SentState::Failed,
+                    reason: Some("the agent failed the task".to_owned()),
+                    host_state: None,
+                    answer: None,
+                    last_event_sequence: 1,
+                    next_attempt_at: now,
+                },
+                now,
+            )
+            .expect("record");
+        NodeStore::in_dir(caller.path())
+            .expect("store")
+            .record_sent_attempt(
+                &host_cancelled.task_id,
+                None,
+                &aether_store::SentAttempt {
+                    state: aether_store::SentState::Failed,
+                    reason: Some(
+                        "the owner of the agent cancelled the task".to_owned(),
+                    ),
+                    host_state: None,
+                    answer: None,
+                    last_event_sequence: 1,
+                    next_attempt_at: now,
+                },
+                now,
+            )
+            .expect("record");
+        NodeStore::in_dir(caller.path())
+            .expect("store")
+            .cancel_sent_task(&caller_cancelled.task_id, now)
+            .expect("cancel");
+        let server = served(caller.path(), shared_in(caller.path()));
+        assert_eq!(
+            server
+                .mcp_get_task(&GetTaskParams::new(waiting.task_id))
+                .expect("working")
+                .task
+                .status(),
+            TaskStatus::Working
+        );
+        let answered_task = server
+            .mcp_get_task(&GetTaskParams::new(answered.task_id))
+            .expect("completed");
+        assert_eq!(answered_task.task.status(), TaskStatus::Completed);
+        let failed_task = server
+            .mcp_get_task(&GetTaskParams::new(failed.task_id))
+            .expect("failed tool outcome");
+        assert_eq!(failed_task.task.status(), TaskStatus::Completed);
+        assert_eq!(
+            serde_json::to_value(failed_task.task).expect("json")["result"]["isError"],
+            serde_json::json!(true)
+        );
+        let host_cancelled_task = server
+            .mcp_get_task(&GetTaskParams::new(host_cancelled.task_id))
+            .expect("host cancelled");
+        assert_eq!(host_cancelled_task.task.status(), TaskStatus::Completed);
+        assert_eq!(
+            serde_json::to_value(host_cancelled_task.task).expect("json")["result"]["isError"],
+            serde_json::json!(true)
+        );
+        let caller_cancelled_task = server
+            .mcp_get_task(&GetTaskParams::new(caller_cancelled.task_id))
+            .expect("caller cancelled");
+        assert_eq!(caller_cancelled_task.task.status(), TaskStatus::Cancelled);
+        assert!(
+            server
+                .mcp_get_task(&GetTaskParams::new(
+                    "00000000-0000-4000-8000-000000000099".to_owned()
+                ))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn tasks_cancel_stops_a_sent_task_without_the_administration_socket() {
+        use rmcp::model::{CancelTaskParams, GetTaskParams, TaskStatus};
+
+        let (_host, caller) = caller();
+        let now = aether_core::time::unix_timestamp(std::time::SystemTime::now())
+            .expect("time");
+        let waiting = crate::outbox::enqueue(caller.path(), "tudor", "stop", now)
+            .expect("enqueue");
+        let working = crate::outbox::enqueue(
+            caller.path(),
+            "tudor",
+            "halt",
+            now.saturating_add(1),
+        )
+        .expect("enqueue");
+        NodeStore::in_dir(caller.path())
+            .expect("store")
+            .record_sent_attempt(
+                &working.task_id,
+                None,
+                &aether_store::SentAttempt {
+                    state: aether_store::SentState::Working,
+                    reason: None,
+                    host_state: None,
+                    answer: None,
+                    last_event_sequence: 1,
+                    next_attempt_at: now,
+                },
+                now,
+            )
+            .expect("record");
+        let administration = shared_in(caller.path());
+        let node = Arc::new(FakeNode::default());
+        administration.lock().expect("administration must lock").set_live(node.clone());
+        let courier = Arc::new(RecordingCourier::default());
+        let server =
+            served(caller.path(), administration).with_courier(courier.clone());
+        server
+            .mcp_cancel_task(&CancelTaskParams::new(waiting.task_id.clone()))
+            .expect("cancel waiting");
+        server
+            .mcp_cancel_task(&CancelTaskParams::new(working.task_id.clone()))
+            .expect("cancel working");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(node.calls().is_empty());
+        assert_eq!(
+            server
+                .mcp_get_task(&GetTaskParams::new(waiting.task_id))
+                .expect("get waiting")
+                .task
+                .status(),
+            TaskStatus::Cancelled
+        );
+        assert_eq!(
+            server
+                .mcp_get_task(&GetTaskParams::new(working.task_id))
+                .expect("get working")
+                .task
+                .status(),
+            TaskStatus::Cancelled
+        );
+        assert_eq!(courier.requests().len(), 1);
+        assert_eq!(courier.requests()[0].kind, crate::transport::FrameKind::Cancel);
     }
 
     #[tokio::test]

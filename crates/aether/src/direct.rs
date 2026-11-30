@@ -16,7 +16,9 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use crate::{
     data_dir::DataDir,
     discovery::{Invitation, wire::WireInvitation},
-    transport::{A2aAuthorization, A2aRequest, Frame, FrameKind, TransportError},
+    transport::{
+        A2aAuthorization, A2aCancel, A2aRequest, Frame, FrameKind, TransportError,
+    },
 };
 
 /// The scope id and kind of a direct connection.
@@ -592,6 +594,23 @@ pub fn resend_frame(
     after: u64,
 ) -> Result<Frame, DirectError> {
     request_frame_after(authorization, SCOPE, text, ids, Some(after))
+}
+
+/// The cancel frame for a task that this node already sent to the host.
+pub fn cancel_frame(task_id: &str) -> Result<Frame, DirectError> {
+    Ok(Frame {
+        version: 0,
+        kind: FrameKind::Cancel,
+        exchange_id: uuid::Uuid::new_v4().to_string(),
+        scope_id: SCOPE.to_owned(),
+        task_id: Some(task_id.to_owned()),
+        payload: serde_json::to_value(A2aCancel {
+            id: task_id.to_owned(),
+            metadata: None,
+            tenant: None,
+        })
+        .map_err(|_| DirectError::Invalid)?,
+    })
 }
 
 fn request_frame_after(

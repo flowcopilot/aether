@@ -33,7 +33,7 @@ CONSTANTS
     SlowAttempts    \* TRUE: an attempt can outlive its LEASE (see below)
 
 Active   == {"waiting", "working"}
-Terminal == {"answered", "failed", "not_delivered"}
+Terminal == {"answered", "failed", "not_delivered", "cancelled"}
 SentStates == Active \cup Terminal
 
 \* What one exchange tells the sender. "unreachable" is a lost or late
@@ -185,6 +185,13 @@ EndForEndpoint(p) ==
     /\ att' = [att EXCEPT ![p] = [t \in Tasks |->
                   IF att[p][t].phase = "claimed" THEN NoAttempt ELSE att[p][t]]]
     /\ UNCHANGED <<claims, late, contact, granted, up, net, hostTasks, seen,
+                   nonce>>
+
+\* `cancel_sent_task` / `tasks/cancel`: the caller ends an active sent row.
+CallerCancel(t) ==
+    /\ sent[t].state \in Active
+    /\ sent' = [sent EXCEPT ![t].state = "cancelled", ![t].until = 0, ![t].live = FALSE]
+    /\ UNCHANGED <<claims, late, contact, granted, up, att, net, hostTasks, seen,
                    nonce>>
 
 \* `follow` ends: the last answer is not "working" (or the window closed),
@@ -394,7 +401,7 @@ Next ==
           \/ ClaimDue(p, t) \/ ClaimOne(p, t) \/ Expire(p, t) \/ Record(p, t)
           \/ Send(p, t) \/ LinkRetry(p, t) \/ Receive(p, t) \/ TimeOut(p, t)
     \/ \E p \in Procs : EndForEndpoint(p) \/ Crash(p) \/ Restart(p)
-    \/ \E t \in Tasks : LeaseExpires(t) \/ Deadline(t)
+    \/ \E t \in Tasks : LeaseExpires(t) \/ Deadline(t) \/ CallerCancel(t)
     \/ HostReceive \/ HostFinish \/ Drop \/ ContactEnds \/ HostRevokes
 
 \* The deadline always comes, a stopped process starts again, and a round
@@ -440,7 +447,7 @@ NoStaleRecord ==
 TerminalStable ==
     [][\A t \in Tasks : sent[t].state \in Terminal => sent'[t] = sent[t]]_vars
 
-\* Every sent task ends: answered, failed, or not delivered.
+\* Every sent task ends: answered, failed, not delivered, or cancelled.
 EveryTaskEnds == \A t \in Tasks : <>(sent[t].state \in Terminal)
 
 \* The sender records "failed" only when the host has no live task for it,
