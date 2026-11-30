@@ -157,7 +157,9 @@ An imported invitation must belong to the endpoint key in `~/.aether/host`.
 ## Sent tasks and the inbox
 
 - Without the MCP Tasks extension (`io.modelcontextprotocol/tasks`), `aether.task.send`
-  keeps the task in the outbox of this node and waits up to 20 s. It returns
+  keeps the task in the outbox of this node and waits up to 20 s. If the tool
+  call includes a `progressToken` in `_meta`, the server sends standard
+  `notifications/progress` when delivery or the task status changes. It returns
   the answer (`status: "answered"`, the text in `untrusted.answer`), an error
   (`failed` or `not_delivered`, with a reason), or `status: "waiting"` with the
   task ID. Use `aether.inbox.read` for the answer. `aether.task.cancel` stops a

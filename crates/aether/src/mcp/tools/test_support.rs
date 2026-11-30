@@ -26,6 +26,26 @@ pub(super) async fn call_tool_with_meta_at(
     arguments: serde_json::Value,
     meta: Option<serde_json::Value>,
 ) -> serde_json::Value {
+    let (response, _) = call_tool_collecting_notifications_at(
+        client_writer,
+        client_reader,
+        id,
+        name,
+        arguments,
+        meta,
+    )
+    .await;
+    response
+}
+
+pub(super) async fn call_tool_collecting_notifications_at(
+    client_writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    client_reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    id: u32,
+    name: &str,
+    arguments: serde_json::Value,
+    meta: Option<serde_json::Value>,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
     use tokio::io::AsyncWriteExt;
 
     let mut params = serde_json::json!({"name": name, "arguments": arguments});
@@ -42,7 +62,19 @@ pub(super) async fn call_tool_with_meta_at(
         .write_all(format!("{request}\n").as_bytes())
         .await
         .expect("tool call must send");
-    read_message(client_reader).await
+    let mut notifications = Vec::new();
+    loop {
+        let message = read_message(client_reader).await;
+        if message.get("method")
+            == Some(&serde_json::Value::String("notifications/progress".to_owned()))
+        {
+            notifications.push(message);
+            continue;
+        }
+        if message.get("id") == Some(&serde_json::Value::Number(id.into())) {
+            return (message, notifications);
+        }
+    }
 }
 
 pub(super) async fn call_method_at(

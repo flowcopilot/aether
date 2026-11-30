@@ -27,7 +27,8 @@ mod tests {
     };
 
     use super::test_support::{
-        assert_object_structured_content, call_tool_at, read_message, served,
+        assert_object_structured_content, call_tool_at,
+        call_tool_collecting_notifications_at, read_message, served,
     };
 
     #[test]
@@ -532,6 +533,154 @@ mod tests {
             .expect("call must send");
         let call = read_message(&mut client_reader).await;
         assert!(call["result"]["structuredContent"].is_object());
+        drop(client_writer);
+        drop(client_reader);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+            .await
+            .expect("server must stop with its input")
+            .expect("server task must join")
+            .expect("server must stop without an error");
+    }
+
+    #[tokio::test]
+    async fn task_send_emits_progress_notifications_when_the_client_sends_a_token() {
+        use std::sync::Arc;
+
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        use crate::admin::test_support::{FakeNode, shared_in};
+
+        use super::test_support::{Counting, caller, completed};
+
+        let (_host, caller_dir) = caller();
+        let administration = shared_in(caller_dir.path());
+        let live = Arc::new(FakeNode::default());
+        administration.lock().expect("administration must lock").set_live(live.clone());
+        let node = tokio::spawn({
+            let data_dir = caller_dir.path().to_path_buf();
+            async move {
+                live.outbox().notified().await;
+                let courier: Arc<dyn crate::outbox::Courier> = Counting::new(completed);
+                let now =
+                    aether_core::time::unix_timestamp(std::time::SystemTime::now())
+                        .expect("time");
+                crate::outbox::run_once(&data_dir, courier, None, now).await
+            }
+        });
+        let (client_reader, server_writer) = tokio::io::duplex(65_536);
+        let (server_reader, client_writer) = tokio::io::duplex(65_536);
+        let server = served(caller_dir.path(), administration)
+            .with_send_wait(std::time::Duration::from_secs(10));
+        let serving = tokio::spawn(async move {
+            server
+                .serve((server_reader, server_writer))
+                .await
+                .expect("server must negotiate")
+                .waiting()
+                .await
+        });
+        let mut client_writer = client_writer;
+        let mut client_reader = BufReader::new(client_reader);
+        client_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n",
+            )
+            .await
+            .expect("initialize must send");
+        read_message(&mut client_reader).await;
+        client_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            )
+            .await
+            .expect("notification must send");
+        let (response, notifications) = call_tool_collecting_notifications_at(
+            &mut client_writer,
+            &mut client_reader,
+            2,
+            "aether.task.send",
+            serde_json::json!({"agent": "tudor", "text": "Give me three names"}),
+            Some(serde_json::json!({"progressToken": "wait-progress-1"})),
+        )
+        .await;
+        node.await.expect("the node must run").expect("the round must run");
+        assert!(!notifications.is_empty(), "{notifications:?}");
+        let mut last = 0.0;
+        for notification in &notifications {
+            assert_eq!(notification["params"]["progressToken"], "wait-progress-1");
+            let progress = notification["params"]["progress"]
+                .as_f64()
+                .expect("progress must be a number");
+            assert!(progress > last, "{notification:?}");
+            last = progress;
+            assert!(notification["params"]["message"].is_string());
+        }
+        assert_eq!(response["result"]["structuredContent"]["status"], "answered");
+        drop(client_writer);
+        drop(client_reader);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+            .await
+            .expect("server must stop with its input")
+            .expect("server task must join")
+            .expect("server must stop without an error");
+    }
+
+    #[tokio::test]
+    async fn task_send_sends_no_progress_without_a_token() {
+        use std::sync::Arc;
+
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        use crate::admin::test_support::{FakeNode, shared_in};
+
+        use super::test_support::caller;
+
+        let (_host, caller_dir) = caller();
+        let administration = shared_in(caller_dir.path());
+        administration
+            .lock()
+            .expect("administration must lock")
+            .set_live(Arc::new(FakeNode::default()));
+        let (client_reader, server_writer) = tokio::io::duplex(65_536);
+        let (server_reader, client_writer) = tokio::io::duplex(65_536);
+        let server = served(caller_dir.path(), administration)
+            .with_send_wait(std::time::Duration::from_millis(300));
+        let serving = tokio::spawn(async move {
+            server
+                .serve((server_reader, server_writer))
+                .await
+                .expect("server must negotiate")
+                .waiting()
+                .await
+        });
+        let mut client_writer = client_writer;
+        let mut client_reader = BufReader::new(client_reader);
+        client_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n",
+            )
+            .await
+            .expect("initialize must send");
+        read_message(&mut client_reader).await;
+        client_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            )
+            .await
+            .expect("notification must send");
+        let (response, notifications) = call_tool_collecting_notifications_at(
+            &mut client_writer,
+            &mut client_reader,
+            2,
+            "aether.task.send",
+            serde_json::json!({"agent": "tudor", "text": "Give me three names"}),
+            None,
+        )
+        .await;
+        assert!(notifications.is_empty(), "{notifications:?}");
+        assert_eq!(response["result"]["structuredContent"]["status"], "waiting");
         drop(client_writer);
         drop(client_reader);
         tokio::time::timeout(std::time::Duration::from_secs(5), serving)

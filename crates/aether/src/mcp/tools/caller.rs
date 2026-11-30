@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use rmcp::{
-    handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router,
+    Peer, RoleServer,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, RequestMetaObject},
+    tool, tool_router,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -75,6 +78,69 @@ use super::super::{
     Contacts, ENDED_HINT, McpServer, READY_HINT, Wake, card_json, find_error,
     found_agent, found_person, hub_people, parse_cursor, sent_result, within_find_wait,
 };
+
+impl McpServer {
+    async fn task_send_with_progress(
+        &self,
+        arguments: SendArguments,
+        progress: &mut Option<crate::mcp::wait_progress::WaitProgressSink<'_>>,
+    ) -> CallToolResult {
+        let data_dir = self.data_dir.as_path();
+        let task = match crate::mcp::enqueue_task_send(
+            data_dir,
+            &arguments.agent,
+            &arguments.text,
+        ) {
+            Ok(task) => task,
+            Err(error) => return tool_error(error),
+        };
+        let wake = self.wake_node().await;
+        if wake == Wake::NoNode {
+            self.attempt_without_node(data_dir, &task).await;
+        }
+        let task = match wake {
+            Wake::OldNode => Some(task),
+            _ => {
+                Self::wait_for(data_dir, &task.task_id, self.send_wait, progress).await
+            }
+        };
+        match task {
+            Some(task) => sent_result(data_dir, &task, 0, wake),
+            None => tool_error("the outbox is unavailable"),
+        }
+    }
+
+    async fn inbox_read_with_progress(
+        &self,
+        arguments: InboxReadArguments,
+        progress: &mut Option<crate::mcp::wait_progress::WaitProgressSink<'_>>,
+    ) -> CallToolResult {
+        let data_dir = self.data_dir.as_path();
+        if Uuid::parse_str(&arguments.task_id).is_err() {
+            return tool_error("task_id must be a task ID from aether.task.send");
+        }
+        let wait = arguments.wait_seconds.unwrap_or(0);
+        if wait > 20 {
+            return tool_error("wait_seconds must be from 0 to 20");
+        }
+        let wake = if wait > 0 { self.wake_node().await } else { Wake::Unknown };
+        match Self::wait_for(
+            data_dir,
+            &arguments.task_id,
+            Duration::from_secs(wait),
+            progress,
+        )
+        .await
+        {
+            Some(task) => {
+                sent_result(data_dir, &task, arguments.offset.unwrap_or(0), wake)
+            }
+            None => tool_error(
+                "no task with this ID; list the tasks with aether.inbox.list",
+            ),
+        }
+    }
+}
 
 #[tool_router(router = caller_tool_router, vis = "pub(crate)")]
 impl McpServer {
@@ -278,30 +344,12 @@ impl McpServer {
     async fn task_send(
         &self,
         Parameters(arguments): Parameters<SendArguments>,
+        meta: RequestMetaObject,
+        client: Peer<RoleServer>,
     ) -> CallToolResult {
-        let data_dir = self.data_dir.as_path();
-        let task = match crate::mcp::enqueue_task_send(
-            data_dir,
-            &arguments.agent,
-            &arguments.text,
-        ) {
-            Ok(task) => task,
-            Err(error) => return tool_error(error),
-        };
-        let wake = self.wake_node().await;
-        // Only when no node runs does this process try the task itself. An
-        // old node does not send it: the task waits for a restart.
-        if wake == Wake::NoNode {
-            self.attempt_without_node(data_dir, &task).await;
-        }
-        let task = match wake {
-            Wake::OldNode => Some(task),
-            _ => Self::wait_for(data_dir, &task.task_id, self.send_wait).await,
-        };
-        match task {
-            Some(task) => sent_result(data_dir, &task, 0, wake),
-            None => tool_error("the outbox is unavailable"),
-        }
+        let mut progress =
+            crate::mcp::wait_progress::WaitProgressSink::from_meta(&client, &meta);
+        self.task_send_with_progress(arguments, &mut progress).await
     }
 
     #[tool(
@@ -389,26 +437,12 @@ impl McpServer {
     async fn inbox_read(
         &self,
         Parameters(arguments): Parameters<InboxReadArguments>,
+        meta: RequestMetaObject,
+        client: Peer<RoleServer>,
     ) -> CallToolResult {
-        let data_dir = self.data_dir.as_path();
-        if Uuid::parse_str(&arguments.task_id).is_err() {
-            return tool_error("task_id must be a task ID from aether.task.send");
-        }
-        let wait = arguments.wait_seconds.unwrap_or(0);
-        if wait > 20 {
-            return tool_error("wait_seconds must be from 0 to 20");
-        }
-        let wake = if wait > 0 { self.wake_node().await } else { Wake::Unknown };
-        match Self::wait_for(data_dir, &arguments.task_id, Duration::from_secs(wait))
-            .await
-        {
-            Some(task) => {
-                sent_result(data_dir, &task, arguments.offset.unwrap_or(0), wake)
-            }
-            None => tool_error(
-                "no task with this ID; list the tasks with aether.inbox.list",
-            ),
-        }
+        let mut progress =
+            crate::mcp::wait_progress::WaitProgressSink::from_meta(&client, &meta);
+        self.inbox_read_with_progress(arguments, &mut progress).await
     }
 }
 
@@ -424,7 +458,7 @@ mod tests {
 
     use super::{
         AgentsFindArguments, CancelArguments, InboxListArguments, InboxReadArguments,
-        PeopleFindArguments,
+        PeopleFindArguments, SendArguments,
     };
 
     use crate::admin::test_support::{FakeNode, shared_in};
@@ -435,6 +469,22 @@ mod tests {
     };
 
     use super::super::test_support::*;
+
+    async fn call_task_send(
+        server: &McpServer,
+        arguments: Parameters<SendArguments>,
+    ) -> rmcp::model::CallToolResult {
+        let mut progress = None;
+        server.task_send_with_progress(arguments.0, &mut progress).await
+    }
+
+    async fn call_inbox_read(
+        server: &McpServer,
+        arguments: Parameters<InboxReadArguments>,
+    ) -> rmcp::model::CallToolResult {
+        let mut progress = None;
+        server.inbox_read_with_progress(arguments.0, &mut progress).await
+    }
 
     #[derive(Default)]
     struct RecordingCourier {
@@ -698,10 +748,12 @@ mod tests {
                 crate::outbox::run_once(&data_dir, courier, None, now).await
             }
         });
-        let result = served(caller.path(), administration)
-            .with_send_wait(std::time::Duration::from_secs(10))
-            .task_send(send_arguments("tudor", "Give me three names"))
-            .await;
+        let result = call_task_send(
+            &served(caller.path(), administration)
+                .with_send_wait(std::time::Duration::from_secs(10)),
+            send_arguments("tudor", "Give me three names"),
+        )
+        .await;
         node.await.expect("the node must run").expect("the round must run");
         let body = decode(&result);
         assert_eq!(body["status"], "answered");
@@ -718,10 +770,12 @@ mod tests {
             .lock()
             .expect("administration must lock")
             .set_live(Arc::new(FakeNode::default()));
-        let result = served(caller.path(), administration)
-            .with_send_wait(std::time::Duration::from_millis(300))
-            .task_send(send_arguments("tudor", "Give me three names"))
-            .await;
+        let result = call_task_send(
+            &served(caller.path(), administration)
+                .with_send_wait(std::time::Duration::from_millis(300)),
+            send_arguments("tudor", "Give me three names"),
+        )
+        .await;
         let body = decode(&result);
         assert_eq!(body["status"], "waiting");
         assert_eq!(body["nodeRunning"], true);
@@ -740,11 +794,13 @@ mod tests {
      {
         let (_host, caller) = caller();
         let courier = Counting::new(unreachable);
-        let result = served(caller.path(), shared_in(caller.path()))
-            .with_send_wait(std::time::Duration::from_millis(500))
-            .with_courier(courier.clone())
-            .task_send(send_arguments("tudor", "Give me three names"))
-            .await;
+        let result = call_task_send(
+            &served(caller.path(), shared_in(caller.path()))
+                .with_send_wait(std::time::Duration::from_millis(500))
+                .with_courier(courier.clone()),
+            send_arguments("tudor", "Give me three names"),
+        )
+        .await;
         let body = decode(&result);
         assert_eq!(body["status"], "waiting");
         assert_eq!(body["nodeRunning"], false);
@@ -781,11 +837,13 @@ mod tests {
             .expect("the answer must write");
         });
         let courier = Counting::new(completed);
-        let result = McpServer::new(socket, caller.path().to_path_buf(), None, false)
-            .with_send_wait(std::time::Duration::from_millis(300))
-            .with_courier(courier.clone())
-            .task_send(send_arguments("tudor", "Give me three names"))
-            .await;
+        let result = call_task_send(
+            &McpServer::new(socket, caller.path().to_path_buf(), None, false)
+                .with_send_wait(std::time::Duration::from_millis(300))
+                .with_courier(courier.clone()),
+            send_arguments("tudor", "Give me three names"),
+        )
+        .await;
         old_node.join().expect("the old node must answer");
         let body = decode(&result);
         assert_eq!(body["status"], "waiting");
@@ -801,13 +859,16 @@ mod tests {
     async fn task_send_refuses_unknown_contacts_and_bad_text() {
         let (_host, caller) = caller();
         let server = served(caller.path(), shared_in(caller.path()));
-        let unknown = server.task_send(send_arguments("nobody", "work")).await;
+        let unknown = call_task_send(&server, send_arguments("nobody", "work")).await;
         assert_eq!(unknown.is_error, Some(true));
         assert!(decode_text(&unknown).contains("no agent with this name"));
-        let empty = server.task_send(send_arguments("tudor", "   ")).await;
+        let empty = call_task_send(&server, send_arguments("tudor", "   ")).await;
         assert_eq!(empty.is_error, Some(true));
-        let long =
-            server.task_send(send_arguments("tudor", &"a".repeat(16 * 1024 + 1))).await;
+        let long = call_task_send(
+            &server,
+            send_arguments("tudor", &"a".repeat(16 * 1024 + 1)),
+        )
+        .await;
         assert_eq!(long.is_error, Some(true));
     }
 
@@ -859,11 +920,14 @@ mod tests {
         assert_eq!(next["tasks"][0]["taskId"], first.task_id.as_str());
 
         let read = |offset| {
-            server.inbox_read(Parameters(InboxReadArguments {
-                task_id: second.task_id.clone(),
-                offset,
-                wait_seconds: None,
-            }))
+            call_inbox_read(
+                &server,
+                Parameters(InboxReadArguments {
+                    task_id: second.task_id.clone(),
+                    offset,
+                    wait_seconds: None,
+                }),
+            )
         };
         let part = decode(&read(None).await);
         assert_eq!(part["status"], "answered");

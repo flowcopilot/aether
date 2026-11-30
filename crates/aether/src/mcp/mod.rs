@@ -31,6 +31,7 @@ pub(crate) mod output;
 pub(crate) mod support;
 pub(crate) mod tasks;
 pub(crate) mod tools;
+pub(crate) mod wait_progress;
 
 use output::{SentResultOutput, UntrustedAnswerPart};
 use support::{no_node, tool_error, tool_success, tool_success_value};
@@ -196,6 +197,7 @@ impl McpServer {
         data_dir: &Path,
         task_id: &str,
         wait: Duration,
+        progress: &mut Option<wait_progress::WaitProgressSink<'_>>,
     ) -> Option<SentTask> {
         let started = std::time::Instant::now();
         let mut store = None;
@@ -206,6 +208,11 @@ impl McpServer {
             let task = store
                 .as_ref()
                 .and_then(|store| store.sent_task(task_id).ok().flatten());
+            if let Some(task) = task.as_ref()
+                && let Some(sink) = progress.as_mut()
+            {
+                sink.observe_task(task).await;
+            }
             if task.as_ref().is_none_or(|task| !task.state.is_active())
                 || started.elapsed() >= wait
             {
