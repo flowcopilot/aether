@@ -159,7 +159,9 @@ An imported invitation must belong to the endpoint key in `~/.aether/host`.
 - `aether.task.send` keeps the task in the outbox of this node and waits up to
   20 s. It returns the answer (`status: "answered"`, the text in
   `untrusted.answer`), an error (`failed` or `not_delivered`, with a reason),
-  or `status: "waiting"` with the task ID.
+  or `status: "waiting"` with the task ID. The result also has the same JSON
+  in `structuredContent`, described by the tool's `outputSchema`. The text
+  block stays for clients that read only text.
 - `aether node serve` runs the outbox. It sends a waiting task again with the
   same task ID and idempotency key, so the other agent does the task once. It
   tries a full queue again after a back-off, and an agent that the hub shows

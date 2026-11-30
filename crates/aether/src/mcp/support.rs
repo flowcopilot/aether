@@ -3,6 +3,7 @@ use std::io;
 use rmcp::model::{CallToolResult, ContentBlock};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::json;
 
 use crate::admin::AuditEntry;
@@ -34,6 +35,13 @@ pub fn audit_item(fields: &[AuditField], entry: &AuditEntry) -> serde_json::Valu
 
 pub fn tool_success(message: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(message)])
+}
+
+pub fn tool_success_value<T: Serialize>(value: &T) -> CallToolResult {
+    match serde_json::to_value(value) {
+        Ok(value) => CallToolResult::structured(value),
+        Err(_) => tool_error("tool output could not encode"),
+    }
 }
 
 pub fn tool_error(message: impl Into<String>) -> CallToolResult {

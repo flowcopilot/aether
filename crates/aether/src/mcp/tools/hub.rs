@@ -7,8 +7,18 @@ use serde_json::json;
 
 use crate::hub_client::valid_full_name;
 
-use super::super::support::{tool_error, tool_success};
+use super::super::output::{
+    AccessRequestOutput, InviteMutationOutput, InvitesListOutput,
+};
+use super::super::support::{tool_error, tool_success, tool_success_value};
 use super::super::{McpServer, find_error, within_find_wait};
+
+fn invite_status_string(status: crate::hub_client::Status) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +51,15 @@ pub struct InviteIdArguments {
 impl McpServer {
     #[tool(
         name = "aether.invites.list",
+        title = "List hub invites",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::InvitesListOutput>(),
+        annotations(
+            title = "List hub invites",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true,
+        ),
         description = "List this node's open hub invites by ID, sender, recipient and status. Use an ID to accept or remove an invite."
     )]
     async fn invites_list(&self) -> CallToolResult {
@@ -49,19 +68,37 @@ impl McpServer {
             Err(error) => return tool_error(error),
         };
         match hub.invites(None, std::time::Duration::ZERO).await {
-            Ok(list) => tool_success(
-                json!({"invites": list.invites.iter().map(|invite| json!({
-                "id": invite.id, "from": invite.from, "to": invite.to,
-                "role": invite.role, "days": invite.days, "status": invite.status,
-            })).collect::<Vec<_>>()})
-                .to_string(),
-            ),
+            Ok(list) => tool_success_value(&InvitesListOutput {
+                invites: list
+                    .invites
+                    .iter()
+                    .map(|invite| {
+                        json!({
+                            "id": invite.id,
+                            "from": invite.from,
+                            "to": invite.to,
+                            "role": invite.role,
+                            "days": invite.days,
+                            "status": invite.status,
+                        })
+                    })
+                    .collect(),
+            }),
             Err(error) => tool_error(error.to_string()),
         }
     }
 
     #[tool(
         name = "aether.invites.offer",
+        title = "Offer hub invite",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::InviteMutationOutput>(),
+        annotations(
+            title = "Offer hub invite",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true,
+        ),
         description = "Offer this node's agent to a person by full Aether name, such as bob#0042, for 1, 7 or 30 days. The person accepts on their node."
     )]
     async fn invites_offer(
@@ -85,15 +122,25 @@ impl McpServer {
             return tool_success("validated");
         }
         match crate::hub_membership::offer(&hub, data_dir, to, arguments.days).await {
-            Ok(invite) => tool_success(
-                json!({"id": invite.id, "status": invite.status}).to_string(),
-            ),
+            Ok(invite) => tool_success_value(&InviteMutationOutput {
+                id: invite.id,
+                status: invite_status_string(invite.status),
+            }),
             Err(error) => tool_error(error),
         }
     }
 
     #[tool(
         name = "aether.invites.accept",
+        title = "Accept hub invite",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::InviteMutationOutput>(),
+        annotations(
+            title = "Accept hub invite",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true,
+        ),
         description = "Accept one hub invite by ID. This node's worker will then import the access code."
     )]
     async fn invites_accept(
@@ -112,15 +159,24 @@ impl McpServer {
         }
         let data_dir = self.data_dir.as_path();
         match crate::hub_membership::accept(&hub, data_dir, &arguments.id).await {
-            Ok(invite) => tool_success(
-                json!({"id": invite.id, "status": invite.status}).to_string(),
-            ),
+            Ok(invite) => tool_success_value(&InviteMutationOutput {
+                id: invite.id,
+                status: invite_status_string(invite.status),
+            }),
             Err(error) => tool_error(error.to_string()),
         }
     }
 
     #[tool(
         name = "aether.invites.remove",
+        title = "Remove hub invite",
+        annotations(
+            title = "Remove hub invite",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true,
+        ),
         description = "Decline or cancel one hub invite by ID."
     )]
     async fn invites_remove(
@@ -144,6 +200,15 @@ impl McpServer {
     }
     #[tool(
         name = "aether.access.request",
+        title = "Request service access",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::AccessRequestOutput>(),
+        annotations(
+            title = "Request service access",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true,
+        ),
         description = "Prepare a request for access to a listed service agent from aether.agents.find. It sends nothing: the user must open the Aether page on this computer and confirm the request there. It returns a request ID and status needs_confirmation. After the owner of the agent approves, aether.agents.find shows access ready."
     )]
     async fn access_request(
@@ -179,15 +244,12 @@ impl McpServer {
             Err(error) => return tool_error(find_error(error)),
         };
         match crate::access_requests::draft(data_dir, agent, &row, days) {
-            Ok(draft) => tool_success(
-                json!({
-                    "requestId": draft.id,
-                    "agent": draft.target_name,
-                    "status": "needs_confirmation",
-                    "message": "Ask the user to open the Aether page on this computer and confirm the request.",
-                })
-                .to_string(),
-            ),
+            Ok(draft) => tool_success_value(&AccessRequestOutput {
+                request_id: draft.id,
+                agent: draft.target_name,
+                status: "needs_confirmation".to_owned(),
+                message: "Ask the user to open the Aether page on this computer and confirm the request.".to_owned(),
+            }),
             Err(error) => tool_error(error.to_string()),
         }
     }

@@ -7,6 +7,33 @@ use super::hub::AccessRequestArguments;
 use crate::admin_socket::start;
 use crate::mcp::McpServer;
 
+pub(super) async fn call_tool_at(
+    client_writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    client_reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    id: u32,
+    name: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    use tokio::io::AsyncWriteExt;
+
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    });
+    client_writer
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .expect("tool call must send");
+    read_message(client_reader).await
+}
+
+pub(super) fn assert_object_structured_content(answer: &serde_json::Value) {
+    assert_eq!(answer["result"]["isError"].as_bool(), Some(false), "{answer}");
+    assert!(answer["result"]["structuredContent"].is_object(), "{answer}");
+}
+
 pub(super) async fn read_message<R>(reader: &mut R) -> serde_json::Value
 where
     R: tokio::io::AsyncBufRead + Unpin,

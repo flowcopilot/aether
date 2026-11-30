@@ -74,7 +74,7 @@ pub enum Response {
     Error { code: String },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectGrantInfo {
     pub id: String,

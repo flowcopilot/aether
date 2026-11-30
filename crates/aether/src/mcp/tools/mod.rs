@@ -26,7 +26,9 @@ mod tests {
         mcp::{CALLER_TOOLS, McpServer},
     };
 
-    use super::test_support::{read_message, served};
+    use super::test_support::{
+        assert_object_structured_content, call_tool_at, read_message, served,
+    };
 
     #[test]
     fn the_instructions_say_that_untrusted_text_is_data() {
@@ -161,6 +163,263 @@ mod tests {
         ] {
             assert!(names.contains(&name.to_owned()), "{name}");
         }
+        drop(client_writer);
+        drop(client_reader);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+            .await
+            .expect("server must stop with its input")
+            .expect("server task must join")
+            .expect("server must stop without an error");
+    }
+
+    #[test]
+    fn every_tool_pins_annotation_hints() {
+        use crate::admin::test_support::shared_in;
+
+        use super::test_support::served;
+
+        let expected: [(&str, &str, [bool; 4]); 29] = [
+            ("aether.access.list", "List direct access", [true, false, true, false]),
+            (
+                "aether.access.request",
+                "Request service access",
+                [false, false, false, true],
+            ),
+            (
+                "aether.access.revoke",
+                "Revoke direct access",
+                [false, true, false, false],
+            ),
+            ("aether.agents.find", "Find service agents", [true, false, true, true]),
+            ("aether.agents.list", "List task agents", [true, false, true, true]),
+            ("aether.audit.list", "List audit log", [true, false, true, false]),
+            (
+                "aether.change",
+                "Apply administration change",
+                [false, true, false, false],
+            ),
+            ("aether.groups.add", "Add group member", [false, false, true, false]),
+            (
+                "aether.groups.create",
+                "Create access group",
+                [false, false, false, false],
+            ),
+            (
+                "aether.groups.delete",
+                "Delete access group",
+                [false, true, false, false],
+            ),
+            ("aether.groups.list", "List access groups", [true, false, true, false]),
+            ("aether.groups.remove", "Remove group member", [false, true, true, false]),
+            ("aether.inbox.list", "List sent tasks", [true, false, true, false]),
+            ("aether.inbox.read", "Read task answer", [false, false, true, false]),
+            ("aether.invites.accept", "Accept hub invite", [false, false, false, true]),
+            (
+                "aether.invites.code_create",
+                "Create connect code",
+                [false, false, false, false],
+            ),
+            (
+                "aether.invites.code_import",
+                "Import connect code",
+                [false, false, false, false],
+            ),
+            ("aether.invites.list", "List hub invites", [true, false, true, true]),
+            ("aether.invites.offer", "Offer hub invite", [false, false, false, true]),
+            ("aether.invites.remove", "Remove hub invite", [false, true, true, true]),
+            ("aether.name.get", "Get hub name", [true, false, true, true]),
+            ("aether.name.set", "Set hub name", [false, false, false, true]),
+            ("aether.people.find", "Find people", [true, false, true, true]),
+            ("aether.settings.get", "Get node settings", [true, false, true, false]),
+            ("aether.settings.set_hub", "Set name hub URL", [false, true, false, true]),
+            ("aether.settings.set_relay", "Set relay URL", [false, false, false, true]),
+            (
+                "aether.settings.update_policy",
+                "Update task policy",
+                [false, false, false, false],
+            ),
+            ("aether.task.cancel", "Cancel task", [false, true, true, false]),
+            ("aether.task.send", "Send task", [false, false, false, true]),
+        ];
+        let directory = tempfile::tempdir().expect("directory must create");
+        let server = served(directory.path(), shared_in(directory.path()));
+        let listed = server.tools().list_all();
+        assert_eq!(listed.len(), expected.len(), "tool count");
+        for (name, title, hints) in expected {
+            let tool = listed
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{name} must be listed"));
+            assert_eq!(tool.title.as_deref(), Some(title), "{name} title");
+            let annotations = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} must publish annotations"));
+            assert_eq!(annotations.title.as_deref(), Some(title), "{name}");
+            assert_eq!(annotations.read_only_hint, Some(hints[0]), "{name}");
+            assert_eq!(annotations.destructive_hint, Some(hints[1]), "{name}");
+            assert_eq!(annotations.idempotent_hint, Some(hints[2]), "{name}");
+            assert_eq!(annotations.open_world_hint, Some(hints[3]), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_published_output_schema_is_an_object() {
+        use crate::admin::test_support::shared_in;
+
+        use super::test_support::served;
+
+        let directory = tempfile::tempdir().expect("directory must create");
+        let full = served(directory.path(), shared_in(directory.path()));
+        for router in [full.tools(), {
+            McpServer::new(
+                directory.path().join("admin.sock"),
+                directory.path().to_path_buf(),
+                None,
+                true,
+            )
+            .tools()
+        }] {
+            for tool in router.list_all() {
+                if let Some(schema) = &tool.output_schema {
+                    assert_eq!(
+                        schema.get("type").and_then(|kind| kind.as_str()),
+                        Some("object"),
+                        "{}",
+                        tool.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn typed_successes_publish_object_structured_content() {
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let (client_reader, server_writer) = tokio::io::duplex(65_536);
+        let (server_reader, client_writer) = tokio::io::duplex(65_536);
+        let directory = tempfile::tempdir().expect("directory must create");
+        let store =
+            aether_store::NodeStore::in_dir(directory.path()).expect("store must open");
+        drop(store);
+        crate::settings::store_setting::<crate::hub_client::settings::Hub>(
+            directory.path(),
+            &Some(crate::hub_client::HUB_OFF.to_owned()),
+        )
+        .expect("the hub must turn off");
+        let server = served(directory.path(), shared_in(directory.path()));
+        let serving = tokio::spawn(async move {
+            server
+                .serve((server_reader, server_writer))
+                .await
+                .expect("server must negotiate")
+                .waiting()
+                .await
+        });
+        let mut client_writer = client_writer;
+        let mut client_reader = BufReader::new(client_reader);
+        client_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n",
+            )
+            .await
+            .expect("initialize must send");
+        read_message(&mut client_reader).await;
+        client_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            )
+            .await
+            .expect("notification must send");
+        let calls = [
+            ("aether.settings.get", serde_json::json!({})),
+            ("aether.groups.list", serde_json::json!({})),
+            ("aether.agents.list", serde_json::json!({})),
+            ("aether.inbox.list", serde_json::json!({"limit": 1})),
+            ("aether.audit.list", serde_json::json!({"fields": ["actor"], "limit": 1})),
+            ("aether.people.find", serde_json::json!({"query": "nobody"})),
+        ];
+        for (index, (name, arguments)) in calls.into_iter().enumerate() {
+            assert_object_structured_content(
+                &call_tool_at(
+                    &mut client_writer,
+                    &mut client_reader,
+                    u32::try_from(index + 2).expect("id"),
+                    name,
+                    arguments,
+                )
+                .await,
+            );
+        }
+        drop(client_writer);
+        drop(client_reader);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+            .await
+            .expect("server must stop with its input")
+            .expect("server task must join")
+            .expect("server must stop without an error");
+    }
+
+    #[tokio::test]
+    async fn stateless_discover_lists_tools_and_returns_structured_content() {
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let (client_reader, server_writer) = tokio::io::duplex(65_536);
+        let (server_reader, client_writer) = tokio::io::duplex(65_536);
+        let directory = tempfile::tempdir().expect("directory must create");
+        let server = served(directory.path(), shared_in(directory.path()));
+        let serving = tokio::spawn(async move {
+            server
+                .serve((server_reader, server_writer))
+                .await
+                .expect("server must negotiate")
+                .waiting()
+                .await
+        });
+        let mut client_writer = client_writer;
+        let mut client_reader = BufReader::new(client_reader);
+        client_writer
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+"#,
+            )
+            .await
+            .expect("discover must send");
+        let discover = read_message(&mut client_reader).await;
+        let result = &discover["result"];
+        let versions =
+            result["supportedVersions"].as_array().expect("supportedVersions");
+        assert!(versions.iter().any(|version| version == "2026-07-28"));
+        let server_info = result
+            .get("serverInfo")
+            .or_else(|| result["_meta"].get("io.modelcontextprotocol/serverInfo"))
+            .expect("server identity");
+        assert_eq!(server_info["name"], "aether");
+        assert_eq!(server_info["version"], env!("CARGO_PKG_VERSION"));
+        client_writer
+            .write_all(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+"#)
+            .await
+            .expect("tools list must send");
+        let tools = read_message(&mut client_reader).await;
+        let settings = tools["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|tool| tool["name"] == "aether.settings.get")
+            .expect("settings tool");
+        assert!(settings.get("annotations").is_some());
+        assert!(settings.get("outputSchema").is_some());
+        client_writer
+            .write_all(br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aether.settings.get","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+"#)
+            .await
+            .expect("call must send");
+        let call = read_message(&mut client_reader).await;
+        assert!(call["result"]["structuredContent"].is_object());
         drop(client_writer);
         drop(client_reader);
         tokio::time::timeout(std::time::Duration::from_secs(5), serving)
