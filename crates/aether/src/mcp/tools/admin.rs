@@ -11,8 +11,14 @@ use crate::admin_socket::{Request, Response};
 use crate::hub_client::{AgentKind, HUB_OFF, valid_name_part};
 
 use super::super::McpServer;
+use super::super::output::{
+    AccessListOutput, AuditListOutput, CodeCreateOutput, CodeImportOutput,
+    GroupsListOutput, NameGetOutput, NameSetOutput, PolicySnapshot, PolicyUpdateOutput,
+    SettingStatusOutput, SettingsGetOutput,
+};
 use super::super::support::{
     AuditField, audit_item, no_node, refused, tool_error, tool_result, tool_success,
+    tool_success_value,
 };
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -104,20 +110,27 @@ pub struct RevokeArguments {
 impl McpServer {
     #[tool(
         name = "aether.settings.get",
+        title = "Get node settings",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::SettingsGetOutput>(),
+        annotations(
+            title = "Get node settings",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false,
+        ),
         description = "Read the node's saved task policy, relay and hub settings. Task policy changes need a node restart."
     )]
     async fn settings_get(&self) -> CallToolResult {
         let data_dir = self.data_dir.as_path();
         let policy = match crate::policy::policy_settings(data_dir) {
-            Ok(policy) => policy.map(|settings| {
-                json!({
-                    "workspace": settings.workspace,
-                    "maxContextTokens": settings.max_context_tokens,
-                    "maxSeconds": settings.max_seconds,
-                    "queueGlobal": settings.queue.global,
-                    "queuePerPeer": settings.queue.per_peer,
-                    "runningTasks": settings.queue.running,
-                })
+            Ok(policy) => policy.map(|settings| PolicySnapshot {
+                workspace: settings.workspace,
+                max_context_tokens: settings.max_context_tokens,
+                max_seconds: settings.max_seconds,
+                queue_global: settings.queue.global,
+                queue_per_peer: settings.queue.per_peer,
+                running_tasks: settings.queue.running,
             }),
             Err(_) => return tool_error("the node policy is unavailable"),
         };
@@ -129,19 +142,25 @@ impl McpServer {
         let Ok(hub_url) = self.node_hub().resolve_url() else {
             return tool_error("the node hub setting is unavailable");
         };
-        tool_success(
-            json!({
-                "policy": policy,
-                "relayUrl": relay_url,
-                "hubUrl": hub_url,
-                "policyChangesNeedRestart": true,
-            })
-            .to_string(),
-        )
+        tool_success_value(&SettingsGetOutput {
+            policy,
+            relay_url,
+            hub_url,
+            policy_changes_need_restart: true,
+        })
     }
 
     #[tool(
         name = "aether.settings.update_policy",
+        title = "Update task policy",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::PolicyUpdateOutput>(),
+        annotations(
+            title = "Update task policy",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false,
+        ),
         description = "Validate or save task policy limits and the task folder root. Omitted fields keep their values. A new task folder root or a higher limit waits for the owner's confirmation in the admin UI. Saved changes take effect after a node restart."
     )]
     async fn settings_update_policy(
@@ -172,28 +191,23 @@ impl McpServer {
             running_tasks: arguments.running_tasks,
             dry_run: arguments.dry_run,
         }) {
-            Ok(Response::Validated) => tool_success(
-                json!({
-                    "status": "validated",
-                    "restartRequired": false,
-                })
-                .to_string(),
-            ),
-            Ok(Response::Applied) => tool_success(
-                json!({
-                    "status": "saved",
-                    "restartRequired": true,
-                })
-                .to_string(),
-            ),
-            Ok(Response::Pending) => tool_success(
-                json!({
-                    "status": "pending",
-                    "restartRequired": false,
-                    "next": "The owner confirms this change on the Advanced page.",
-                })
-                .to_string(),
-            ),
+            Ok(Response::Validated) => tool_success_value(&PolicyUpdateOutput {
+                status: "validated".to_owned(),
+                restart_required: false,
+                next: None,
+            }),
+            Ok(Response::Applied) => tool_success_value(&PolicyUpdateOutput {
+                status: "saved".to_owned(),
+                restart_required: true,
+                next: None,
+            }),
+            Ok(Response::Pending) => tool_success_value(&PolicyUpdateOutput {
+                status: "pending".to_owned(),
+                restart_required: false,
+                next: Some(
+                    "The owner confirms this change on the Advanced page.".to_owned(),
+                ),
+            }),
             Ok(Response::Error { code }) => refused("the policy change", &code),
             _ => tool_error("administration service is unavailable"),
         }
@@ -201,6 +215,15 @@ impl McpServer {
 
     #[tool(
         name = "aether.settings.set_relay",
+        title = "Set relay URL",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::SettingStatusOutput>(),
+        annotations(
+            title = "Set relay URL",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true,
+        ),
         description = "Set the node's relay URL. Use 'off' for local access only. A running node switches relay now; otherwise the saved choice applies on its next start."
     )]
     async fn settings_set_relay(
@@ -218,12 +241,16 @@ impl McpServer {
             return tool_error("use a relay URL that starts with https://, or 'off'");
         }
         if arguments.dry_run {
-            return tool_success(json!({"status": "validated"}).to_string());
+            return tool_success_value(&SettingStatusOutput {
+                status: "validated".to_owned(),
+                restart_required: None,
+            });
         }
         match self.ask(&Request::SetRelay { url: relay.map(str::to_owned) }) {
-            Ok(Response::Applied) => tool_success(
-                json!({"status": "applied", "restartRequired": false}).to_string(),
-            ),
+            Ok(Response::Applied) => tool_success_value(&SettingStatusOutput {
+                status: "applied".to_owned(),
+                restart_required: Some(false),
+            }),
             Ok(Response::Error { code }) => refused("the relay", &code),
             // No node runs: it uses the saved choice on its next start.
             Err(error) if no_node(&error) => {
@@ -231,9 +258,10 @@ impl McpServer {
                     data_dir,
                     &relay.map(str::to_owned),
                 ) {
-                    Ok(()) => tool_success(
-                        json!({"status": "saved", "restartRequired": true}).to_string(),
-                    ),
+                    Ok(()) => tool_success_value(&SettingStatusOutput {
+                        status: "saved".to_owned(),
+                        restart_required: Some(true),
+                    }),
                     Err(_) => tool_error("the relay setting could not be saved"),
                 }
             }
@@ -243,6 +271,15 @@ impl McpServer {
 
     #[tool(
         name = "aether.name.get",
+        title = "Get hub name",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::NameGetOutput>(),
+        annotations(
+            title = "Get hub name",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true,
+        ),
         description = "Read this node's name on the Aether hub."
     )]
     async fn name_get(&self) -> CallToolResult {
@@ -251,15 +288,24 @@ impl McpServer {
             Err(error) => return tool_error(error),
         };
         match hub.account().await {
-            Ok(account) => tool_success(
-                json!({"name": account.map(|account| account.handle)}).to_string(),
-            ),
+            Ok(account) => tool_success_value(&NameGetOutput {
+                name: account.map(|account| account.handle),
+            }),
             Err(error) => tool_error(error.to_string()),
         }
     }
 
     #[tool(
         name = "aether.name.set",
+        title = "Set hub name",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::NameSetOutput>(),
+        annotations(
+            title = "Set hub name",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true,
+        ),
         description = "Claim or change this node's name on the Aether hub. The hub adds a number, as in ana#0042. A first claim keeps the agent type of this node, else makes a personal agent: claim a service agent on the Aether page."
     )]
     async fn name_set(
@@ -296,7 +342,7 @@ impl McpServer {
                     data_dir,
                     account.kind,
                 );
-                tool_success(json!({"name": account.handle}).to_string())
+                tool_success_value(&NameSetOutput { name: account.handle })
             }
             Err(error) => tool_error(error.to_string()),
         }
@@ -304,6 +350,15 @@ impl McpServer {
 
     #[tool(
         name = "aether.invites.code_create",
+        title = "Create connect code",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::CodeCreateOutput>(),
+        annotations(
+            title = "Create connect code",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false,
+        ),
         description = "Grant a person direct access and return a one-time connect code for their endpoint. The running node applies the grant at once."
     )]
     async fn invites_code_create(
@@ -332,7 +387,7 @@ impl McpServer {
             days: arguments.days,
         }) {
             Ok(Response::Invitation { line }) => {
-                tool_success(json!({"code": line}).to_string())
+                tool_success_value(&CodeCreateOutput { code: line })
             }
             Ok(Response::Error { code }) => refused("the invite", &code),
             _ => tool_error("the running node is unavailable"),
@@ -341,6 +396,15 @@ impl McpServer {
 
     #[tool(
         name = "aether.invites.code_import",
+        title = "Import connect code",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::CodeImportOutput>(),
+        annotations(
+            title = "Import connect code",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false,
+        ),
         description = "Import a connect code that another person gave this computer. It becomes an agent you can send tasks to."
     )]
     async fn invites_code_import(
@@ -354,7 +418,7 @@ impl McpServer {
         };
         match crate::direct::import_bundle(data_dir, &bundle) {
             Ok(invitation) => {
-                tool_success(json!({"agent": invitation.agent_id}).to_string())
+                tool_success_value(&CodeImportOutput { agent: invitation.agent_id })
             }
             Err(error) => tool_error(error.to_string()),
         }
@@ -362,12 +426,21 @@ impl McpServer {
 
     #[tool(
         name = "aether.access.list",
+        title = "List direct access",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::AccessListOutput>(),
+        annotations(
+            title = "List direct access",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false,
+        ),
         description = "List people who can send tasks to this running node and their grant IDs."
     )]
     async fn access_list(&self) -> CallToolResult {
         match self.ask(&Request::DirectGrants) {
             Ok(Response::DirectGrants { grants }) => {
-                tool_success(json!({"grants": grants}).to_string())
+                tool_success_value(&AccessListOutput { grants })
             }
             _ => tool_error("the running node is unavailable"),
         }
@@ -375,6 +448,14 @@ impl McpServer {
 
     #[tool(
         name = "aether.access.revoke",
+        title = "Revoke direct access",
+        annotations(
+            title = "Revoke direct access",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false,
+        ),
         description = "Revoke one person's direct access by grant ID. The running node stops accepting new tasks from that grant at once."
     )]
     async fn access_revoke(
@@ -395,21 +476,54 @@ impl McpServer {
     }
     #[tool(
         name = "aether.groups.list",
+        title = "List access groups",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::GroupsListOutput>(),
+        annotations(
+            title = "List access groups",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false,
+        ),
         description = "List incoming access groups and their members."
     )]
     async fn groups_list(&self) -> CallToolResult {
         let data_dir = self.data_dir.as_path();
         match access_groups::list(data_dir) {
-            Ok(groups) => tool_success(json!({ "groups": groups.iter().map(|group| json!({
-                "name": group.name,
-                "members": group.members.iter().map(|member| json!({"agent": member.agent_id, "endpointId": member.endpoint_id})).collect::<Vec<_>>()
-            })).collect::<Vec<_>>() }).to_string()),
+            Ok(groups) => tool_success_value(&GroupsListOutput {
+                groups: groups
+                    .iter()
+                    .map(|group| {
+                        json!({
+                            "name": group.name,
+                            "members": group
+                                .members
+                                .iter()
+                                .map(|member| {
+                                    json!({
+                                        "agent": member.agent_id,
+                                        "endpointId": member.endpoint_id,
+                                    })
+                                })
+                                .collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect(),
+            }),
             Err(error) => tool_error(error),
         }
     }
 
     #[tool(
         name = "aether.groups.create",
+        title = "Create access group",
+        annotations(
+            title = "Create access group",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false,
+        ),
         description = "Create a named incoming access group."
     )]
     async fn groups_create(
@@ -421,6 +535,14 @@ impl McpServer {
 
     #[tool(
         name = "aether.groups.add",
+        title = "Add group member",
+        annotations(
+            title = "Add group member",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false,
+        ),
         description = "Add a person with active direct access to an incoming access group."
     )]
     async fn groups_add(
@@ -437,6 +559,14 @@ impl McpServer {
 
     #[tool(
         name = "aether.groups.remove",
+        title = "Remove group member",
+        annotations(
+            title = "Remove group member",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false,
+        ),
         description = "Remove a person from an incoming access group."
     )]
     async fn groups_remove(
@@ -453,6 +583,14 @@ impl McpServer {
 
     #[tool(
         name = "aether.groups.delete",
+        title = "Delete access group",
+        annotations(
+            title = "Delete access group",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false,
+        ),
         description = "Delete an incoming access group and its memberships."
     )]
     async fn groups_delete(
@@ -463,6 +601,15 @@ impl McpServer {
     }
     #[tool(
         name = "aether.audit.list",
+        title = "List audit log",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::AuditListOutput>(),
+        annotations(
+            title = "List audit log",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false,
+        ),
         description = "List redacted administration audit results."
     )]
     async fn audit_list(
@@ -494,15 +641,19 @@ impl McpServer {
             .collect::<Vec<_>>();
         let next_cursor =
             (items.len() == limit).then_some(cursor.saturating_add(items.len()));
-        let body = json!({"items": items, "next_cursor": next_cursor});
-        match serde_json::to_string(&body) {
-            Ok(body) => tool_success(body),
-            Err(_) => tool_error("aether.audit.list could not encode its response"),
-        }
+        tool_success_value(&AuditListOutput { items, next_cursor })
     }
 
     #[tool(
         name = "aether.change",
+        title = "Apply administration change",
+        annotations(
+            title = "Apply administration change",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false,
+        ),
         description = "Validate or apply one typed administration change."
     )]
     async fn change(
@@ -513,6 +664,15 @@ impl McpServer {
     }
     #[tool(
         name = "aether.settings.set_hub",
+        title = "Set name hub URL",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<crate::mcp::output::SettingStatusOutput>(),
+        annotations(
+            title = "Set name hub URL",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true,
+        ),
         description = "Set the name hub URL. Use 'off' to turn name invites off. The owner page and hub workers use the new value on their next request."
     )]
     async fn settings_set_hub(
@@ -534,7 +694,11 @@ impl McpServer {
         {
             return tool_error("the hub setting could not be saved");
         }
-        tool_success(json!({"status": if arguments.dry_run {"validated"} else {"saved"}, "restartRequired": false}).to_string())
+        let status = if arguments.dry_run { "validated" } else { "saved" };
+        tool_success_value(&SettingStatusOutput {
+            status: status.to_owned(),
+            restart_required: Some(false),
+        })
     }
 }
 
