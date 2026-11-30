@@ -1,8 +1,11 @@
+use aether_store::NodeStore;
 use rmcp::{
-    handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_router,
+    handler::server::{tool::RequestState, wrapper::Parameters},
+    model::{CallToolResponse, CallToolResult, ErrorData, RequestMetaObject},
+    tool, tool_router,
 };
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::hub_client::valid_full_name;
@@ -20,7 +23,7 @@ fn invite_status_string(status: crate::hub_client::Status) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccessRequestArguments {
     /// The full name of a listed service agent, such as law#0042, from
@@ -209,16 +212,26 @@ impl McpServer {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Prepare a request for access to a listed service agent from aether.agents.find. It sends nothing: the user must open the Aether page on this computer and confirm the request there. It returns a request ID and status needs_confirmation. After the owner of the agent approves, aether.agents.find shows access ready."
+        description = "Prepare a request for access to a listed service agent from aether.agents.find. It sends nothing until the owner confirms it on the Aether page on this computer. Clients that support MCP URL elicitation get a link to that page. It returns a request ID and status needs_confirmation until the request is sent, then requested. After the agent owner approves on the hub, aether.agents.find shows access ready."
     )]
     async fn access_request(
         &self,
         Parameters(arguments): Parameters<AccessRequestArguments>,
-    ) -> CallToolResult {
+        request_state: RequestState,
+        meta: RequestMetaObject,
+    ) -> Result<CallToolResponse, ErrorData> {
+        use super::super::elicitation::{
+            caller_page_url, digest_of, err_response, ok_response, opened_retry_state,
+            seal_state, url_elicitation, url_mode,
+        };
+
+        const KIND: &str = "access_request";
+        const TOOL: &str = "aether.access.request";
+
         let data_dir = self.data_dir.as_path();
         let agent = arguments.agent.trim();
         if !crate::hub_client::valid_full_name(agent) {
-            return tool_error(
+            return err_response(
                 "aether.access.request agent must be a full name such as law#0042",
             );
         }
@@ -227,31 +240,100 @@ impl McpServer {
             ..=crate::hub_client::protocol::ACCESS_DAYS_MAX)
             .contains(&days)
         {
-            return tool_error("aether.access.request days must be from 1 to 30");
+            return err_response("aether.access.request days must be from 1 to 30");
+        }
+        let digest = digest_of(&arguments)?;
+        let RequestState(retry_state) = request_state;
+        if let Some(state) = retry_state
+            && let Some(opened) = opened_retry_state(
+                data_dir,
+                TOOL,
+                &digest,
+                RequestState(Some(state)),
+                KIND,
+            )?
+        {
+            let now = aether_core::time::unix_timestamp(std::time::SystemTime::now())
+                .unwrap_or(0);
+            let store = NodeStore::in_dir(data_dir).map_err(|_| {
+                ErrorData::internal_error("the requests are unavailable", None)
+            })?;
+            if let Ok(Some(draft)) = store.access_request_draft(&opened.item_id) {
+                if draft.target_name != agent || u64::from(draft.days) != days {
+                    return err_response("requestState does not match this tool call");
+                }
+                if draft.expires_at <= now {
+                    let store = NodeStore::in_dir(data_dir).map_err(|_| {
+                        ErrorData::internal_error("the requests are unavailable", None)
+                    })?;
+                    let _ = store.remove_access_request_draft(&opened.item_id);
+                    return ok_response(tool_success_value(&AccessRequestOutput {
+                        request_id: opened.item_id,
+                        agent: agent.to_owned(),
+                        status: "expired".to_owned(),
+                        message: "This request draft expired on the Aether page."
+                            .to_owned(),
+                    }));
+                }
+                return ok_response(tool_success_value(&AccessRequestOutput {
+                    request_id: draft.id,
+                    agent: draft.target_name,
+                    status: "needs_confirmation".to_owned(),
+                    message: "Ask the user to open the Aether page on this computer and confirm the request.".to_owned(),
+                }));
+            }
+            if store.access_requested(agent, now).is_ok_and(|requested| requested) {
+                return ok_response(tool_success_value(&AccessRequestOutput {
+                    request_id: opened.item_id,
+                    agent: agent.to_owned(),
+                    status: "requested".to_owned(),
+                    message: "The request was sent to the agent owner. Aether.agents.find shows when access is ready.".to_owned(),
+                }));
+            }
+            return ok_response(tool_success_value(&AccessRequestOutput {
+                request_id: opened.item_id,
+                agent: agent.to_owned(),
+                status: "cancelled".to_owned(),
+                message: "The request draft was removed on the Aether page.".to_owned(),
+            }));
         }
         let hub = match self.caller_hub() {
             Ok(Some(hub)) => hub,
             Ok(None) => {
-                return tool_error("no hub is set, so there are no access requests");
+                return err_response("no hub is set, so there are no access requests");
             }
-            Err(error) => return tool_error(error),
+            Err(error) => return err_response(error),
         };
         let row = match within_find_wait(hub.agent(agent)).await {
             Ok(row) => row,
             Err(crate::hub_client::HubError::NotFound) => {
-                return tool_error("no listed service agent has this name");
+                return err_response("no listed service agent has this name");
             }
-            Err(error) => return tool_error(find_error(error)),
+            Err(error) => return err_response(find_error(error)),
         };
-        match crate::access_requests::draft(data_dir, agent, &row, days) {
-            Ok(draft) => tool_success_value(&AccessRequestOutput {
-                request_id: draft.id,
-                agent: draft.target_name,
-                status: "needs_confirmation".to_owned(),
-                message: "Ask the user to open the Aether page on this computer and confirm the request.".to_owned(),
-            }),
-            Err(error) => tool_error(error.to_string()),
+        let draft = match crate::access_requests::draft(data_dir, agent, &row, days) {
+            Ok(draft) => draft,
+            Err(error) => return err_response(error.to_string()),
+        };
+        let pending = tool_success_value(&AccessRequestOutput {
+            request_id: draft.id.clone(),
+            agent: draft.target_name.clone(),
+            status: "needs_confirmation".to_owned(),
+            message: "Ask the user to open the Aether page on this computer and confirm the request.".to_owned(),
+        });
+        if url_mode(&meta)
+            && let (Some(url), Ok(sealed)) = (
+                caller_page_url(data_dir),
+                seal_state(data_dir, TOOL, &digest, KIND, &draft.id, digest.clone()),
+            )
+        {
+            return Ok(url_elicitation(
+                "Confirm this access request on the Aether page.",
+                url,
+                sealed,
+            ));
         }
+        ok_response(pending)
     }
 }
 
@@ -265,7 +347,26 @@ mod tests {
 
     use crate::admin::test_support::shared_in;
 
+    use rmcp::{handler::server::tool::RequestState, model::RequestMetaObject};
+
+    use crate::mcp::McpServer;
+
     use super::super::test_support::*;
+
+    async fn call_access(
+        server: &McpServer,
+        arguments: Parameters<AccessRequestArguments>,
+    ) -> rmcp::model::CallToolResult {
+        complete_tool_result(
+            server
+                .access_request(
+                    arguments,
+                    RequestState(None),
+                    RequestMetaObject::default(),
+                )
+                .await,
+        )
+    }
 
     #[tokio::test]
     async fn access_request_creates_a_pending_item_and_sends_nothing_to_the_hub() {
@@ -275,7 +376,7 @@ mod tests {
         list_on_hub(&hub, lawyer.path(), "lawyer#0042", "Reviews contracts");
         let server = served(caller.path(), shared_in(caller.path()));
 
-        let result = server.access_request(access_arguments("lawyer#0042")).await;
+        let result = call_access(&server, access_arguments("lawyer#0042")).await;
         assert_eq!(result.is_error, Some(false), "{}", decode_text(&result));
         let answer = decode(&result);
         assert_eq!(answer["agent"], "lawyer#0042");
@@ -314,16 +415,18 @@ mod tests {
                 "aether.access.request agent must be a full name such as law#0042",
             ),
         ] {
-            let result = server.access_request(access_arguments(agent)).await;
+            let result = call_access(&server, access_arguments(agent)).await;
             assert_eq!(result.is_error, Some(true), "{agent}");
             assert_eq!(decode_text(&result), message, "{agent}");
         }
-        let days = server
-            .access_request(Parameters(AccessRequestArguments {
+        let days = call_access(
+            &server,
+            Parameters(AccessRequestArguments {
                 agent: "ana#0042".to_owned(),
                 days: Some(31),
-            }))
-            .await;
+            }),
+        )
+        .await;
         assert_eq!(
             decode_text(&days),
             "aether.access.request days must be from 1 to 30"
@@ -345,7 +448,7 @@ mod tests {
         list_on_hub(&hub, lawyer.path(), "lawyer#0042", "Reviews contracts");
         import_named(caller.path(), lawyer.path(), "lawyer#0042");
         let server = served(caller.path(), shared_in(caller.path()));
-        let contact = server.access_request(access_arguments("lawyer#0042")).await;
+        let contact = call_access(&server, access_arguments("lawyer#0042")).await;
         assert_eq!(decode_text(&contact), "this agent is a contact already");
 
         let hosts: Vec<tempfile::TempDir> = (0..6)
@@ -359,20 +462,20 @@ mod tests {
                 "Reviews tax",
             );
         }
-        let first = server.access_request(access_arguments("service0#0001")).await;
+        let first = call_access(&server, access_arguments("service0#0001")).await;
         assert_eq!(first.is_error, Some(false), "{}", decode_text(&first));
-        let second = server.access_request(access_arguments("service0#0001")).await;
+        let second = call_access(&server, access_arguments("service0#0001")).await;
         assert_eq!(
             decode_text(&second),
             crate::access_requests::DraftError::Duplicate.to_string()
         );
         for index in 1..5 {
-            let result = server
-                .access_request(access_arguments(&format!("service{index}#0001")))
-                .await;
+            let result =
+                call_access(&server, access_arguments(&format!("service{index}#0001")))
+                    .await;
             assert_eq!(result.is_error, Some(false), "{}", decode_text(&result));
         }
-        let sixth = server.access_request(access_arguments("service5#0001")).await;
+        let sixth = call_access(&server, access_arguments("service5#0001")).await;
         assert_eq!(
             decode_text(&sixth),
             crate::access_requests::DraftError::Limit(
@@ -430,5 +533,167 @@ mod tests {
         let kept = approval(friend.path());
         assert_eq!(kept.side, aether_store::ApprovalSide::Receiver);
         assert_eq!(kept.peer_name, "me#0001");
+    }
+
+    #[tokio::test]
+    async fn access_request_url_elicitation_opens_the_caller_page() {
+        use rmcp::model::CallToolResponse;
+
+        use crate::mcp::elicitation::url_client_capabilities;
+
+        let hub = crate::hub_client::test_hub::TestHub::start().await;
+        let caller = hub_caller(&hub);
+        let lawyer = tempfile::tempdir().expect("directory must create");
+        list_on_hub(&hub, lawyer.path(), "lawyer#0042", "Reviews contracts");
+        let server = served(caller.path(), shared_in(caller.path()));
+        let arguments = access_arguments("lawyer#0042");
+        let response = server
+            .access_request(arguments, RequestState(None), url_client_capabilities())
+            .await
+            .expect("tool must run");
+        let CallToolResponse::InputRequired(required) = response else {
+            panic!("url client must get input required");
+        };
+        let url = required
+            .input_requests
+            .as_ref()
+            .and_then(|requests| requests.get("aether_confirm"))
+            .and_then(|request| serde_json::to_value(request).ok())
+            .and_then(|value| value["params"]["url"].as_str().map(str::to_owned))
+            .expect("elicitation must carry a url");
+        assert_eq!(url, "https://127.0.0.1:3000/");
+        assert!(required.request_state.is_some());
+    }
+
+    #[tokio::test]
+    async fn access_request_without_url_elicitation_keeps_the_text_result() {
+        let hub = crate::hub_client::test_hub::TestHub::start().await;
+        let caller = hub_caller(&hub);
+        let lawyer = tempfile::tempdir().expect("directory must create");
+        list_on_hub(&hub, lawyer.path(), "lawyer#0042", "Reviews contracts");
+        let server = served(caller.path(), shared_in(caller.path()));
+        let result = call_access(&server, access_arguments("lawyer#0042")).await;
+        assert_eq!(decode(&result)["status"], "needs_confirmation");
+    }
+
+    #[tokio::test]
+    async fn access_request_retry_keeps_one_draft_and_can_finish_after_confirmation() {
+        use aether_store::{ApprovalKind, ApprovalSide};
+        use rmcp::model::CallToolResponse;
+
+        use crate::mcp::elicitation::url_client_capabilities;
+
+        let hub = crate::hub_client::test_hub::TestHub::start().await;
+        let caller = hub_caller(&hub);
+        let lawyer = tempfile::tempdir().expect("directory must create");
+        list_on_hub(&hub, lawyer.path(), "lawyer#0042", "Reviews contracts");
+        let server = served(caller.path(), shared_in(caller.path()));
+        let meta = url_client_capabilities();
+        let CallToolResponse::InputRequired(required) = server
+            .access_request(
+                access_arguments("lawyer#0042"),
+                RequestState(None),
+                meta.clone(),
+            )
+            .await
+            .expect("first call must run")
+        else {
+            panic!("first call must elicit");
+        };
+        let request_state =
+            required.request_state.clone().expect("request state must be sealed");
+        let store = NodeStore::in_dir(caller.path()).expect("store");
+        let draft_id = store
+            .access_request_drafts(0)
+            .expect("drafts")
+            .pop()
+            .expect("one draft")
+            .id;
+        let before = store.access_request_drafts(0).expect("drafts").len();
+        let still_pending = complete_tool_result(
+            server
+                .access_request(
+                    access_arguments("lawyer#0042"),
+                    RequestState(Some(request_state.clone())),
+                    meta.clone(),
+                )
+                .await,
+        );
+        assert_eq!(before, store.access_request_drafts(0).expect("drafts").len());
+        assert_eq!(decode(&still_pending)["status"], "needs_confirmation");
+        let hub_client =
+            crate::hub_client::NodeHub::new(caller.path().to_path_buf(), None)
+                .client()
+                .expect("hub client must open")
+                .expect("hub must be set");
+        let invite =
+            hub_client.request_access("lawyer#0042", 7).await.expect("hub must accept");
+        let now = aether_core::time::unix_timestamp(std::time::SystemTime::now())
+            .unwrap_or(0);
+        let store = NodeStore::in_dir(caller.path()).expect("store");
+        let draft = store
+            .access_request_draft(&draft_id)
+            .expect("draft must read")
+            .expect("draft must exist");
+        let approval = aether_store::HubApproval {
+            listing: Some(draft.listing),
+            ..crate::hub_membership::new_approval(
+                &invite.id,
+                ApprovalSide::Receiver,
+                ApprovalKind::Request,
+                "lawyer#0042",
+                7,
+                crate::access_groups::REQUESTS_GROUP,
+                now,
+            )
+        };
+        store.put_hub_approval(&approval).expect("approval must store");
+        store.remove_access_request_draft(&draft_id).expect("draft must go");
+        let done = complete_tool_result(
+            server
+                .access_request(
+                    access_arguments("lawyer#0042"),
+                    RequestState(Some(request_state)),
+                    meta,
+                )
+                .await,
+        );
+        assert_eq!(decode(&done)["status"], "requested");
+    }
+
+    #[tokio::test]
+    async fn access_request_retry_rejects_a_mismatched_request_state() {
+        use rmcp::model::CallToolResponse;
+
+        use crate::mcp::elicitation::url_client_capabilities;
+
+        let hub = crate::hub_client::test_hub::TestHub::start().await;
+        let caller = hub_caller(&hub);
+        let lawyer = tempfile::tempdir().expect("directory must create");
+        list_on_hub(&hub, lawyer.path(), "lawyer#0042", "Reviews contracts");
+        let server = served(caller.path(), shared_in(caller.path()));
+        let CallToolResponse::InputRequired(required) = server
+            .access_request(
+                access_arguments("lawyer#0042"),
+                RequestState(None),
+                url_client_capabilities(),
+            )
+            .await
+            .expect("first call must run")
+        else {
+            panic!("first call must elicit");
+        };
+        let mismatch = server
+            .access_request(
+                Parameters(AccessRequestArguments {
+                    agent: "lawyer#0042".to_owned(),
+                    days: Some(14),
+                }),
+                RequestState(required.request_state),
+                url_client_capabilities(),
+            )
+            .await
+            .expect_err("mismatched arguments must fail");
+        assert_eq!(mismatch.code, rmcp::model::ErrorCode::INVALID_PARAMS);
     }
 }

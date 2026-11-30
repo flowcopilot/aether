@@ -826,15 +826,26 @@ pub async fn serve_tls_with_scope_and_handle(
     // The event comes after `build_admin_ui`, which gives the PACT gateway
     // the consent page link.
     let admin_ui = build_admin_ui(administration, options, actual_port);
+    let page_url = format!("https://127.0.0.1:{actual_port}/");
+    // The MCP server reads this file to link the owner to a pending
+    // confirmation. Without it, MCP clients get the text result only.
+    let data = crate::data_dir::DataDir::new(data_dir);
+    if let Err(error) = data.write_admin_page_url(&page_url) {
+        eprintln!("the admin page URL file could not be written: {error}");
+    }
     println!(
         "{}",
         serde_json::json!({
             "event": "admin_listening",
-            "url": format!("https://127.0.0.1:{actual_port}/"),
+            "url": page_url,
         })
     );
     let app = router(UiState { service: ui_service(admin_ui.router) });
-    crate::https::serve(listener, config, UI_HARDENING, handle, app).await
+    let served = crate::https::serve(listener, config, UI_HARDENING, handle, app).await;
+    // A stopped page must not get new links. A crash leaves the file: the
+    // link then fails to load, which tells the owner to start the node.
+    let _ = std::fs::remove_file(data.admin_page_url_file());
+    served
 }
 
 #[derive(Clone)]

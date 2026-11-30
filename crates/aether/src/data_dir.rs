@@ -103,6 +103,21 @@ impl DataDir {
         self.root.join("admin.sock")
     }
 
+    /// The file with the URL of the running admin page.
+    #[must_use]
+    pub fn admin_page_url_file(&self) -> PathBuf {
+        self.root.join("admin-page.url")
+    }
+
+    pub fn write_admin_page_url(&self, url: &str) -> io::Result<()> {
+        std::fs::write(self.admin_page_url_file(), format!("{url}\n"))
+    }
+
+    pub fn read_admin_page_url(&self) -> io::Result<String> {
+        let url = std::fs::read_to_string(self.admin_page_url_file())?;
+        Ok(url.trim().to_owned())
+    }
+
     /// The task folder root of a node created without a policy file: a
     /// `tasks` folder beside the data directory.
     #[must_use]
