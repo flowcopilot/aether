@@ -14,18 +14,56 @@ pub(super) async fn call_tool_at(
     name: &str,
     arguments: serde_json::Value,
 ) -> serde_json::Value {
+    call_tool_with_meta_at(client_writer, client_reader, id, name, arguments, None)
+        .await
+}
+
+pub(super) async fn call_tool_with_meta_at(
+    client_writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    client_reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    id: u32,
+    name: &str,
+    arguments: serde_json::Value,
+    meta: Option<serde_json::Value>,
+) -> serde_json::Value {
     use tokio::io::AsyncWriteExt;
 
+    let mut params = serde_json::json!({"name": name, "arguments": arguments});
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
+    }
     let request = serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "tools/call",
-        "params": {"name": name, "arguments": arguments},
+        "params": params,
     });
     client_writer
         .write_all(format!("{request}\n").as_bytes())
         .await
         .expect("tool call must send");
+    read_message(client_reader).await
+}
+
+pub(super) async fn call_method_at(
+    client_writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    client_reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    id: u32,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    use tokio::io::AsyncWriteExt;
+
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    client_writer
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .expect("request must send");
     read_message(client_reader).await
 }
 

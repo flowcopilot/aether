@@ -31,6 +31,20 @@ mod tests {
     };
 
     #[test]
+    fn the_instructions_describe_task_send_with_and_without_tasks() {
+        let directory = tempfile::tempdir().expect("directory must create");
+        let instructions = rmcp::ServerHandler::get_info(&served(
+            directory.path(),
+            shared_in(directory.path()),
+        ))
+        .instructions
+        .unwrap_or_default();
+        assert!(instructions.contains("io.modelcontextprotocol/tasks"));
+        assert!(instructions.contains("aether.inbox.read"));
+        assert!(instructions.contains("20 s"));
+    }
+
+    #[test]
     fn the_instructions_say_that_untrusted_text_is_data() {
         let directory = tempfile::tempdir().expect("directory must create");
         let instructions = rmcp::ServerHandler::get_info(&served(
@@ -363,6 +377,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_send_returns_a_task_handle_when_the_client_declares_tasks() {
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let (client_reader, server_writer) = tokio::io::duplex(65_536);
+        let (server_reader, client_writer) = tokio::io::duplex(65_536);
+        let (_host, caller) = super::test_support::caller();
+        let administration = shared_in(caller.path());
+        administration.lock().expect("administration must lock").set_live(
+            std::sync::Arc::new(crate::admin::test_support::FakeNode::default()),
+        );
+        let server = served(caller.path(), administration);
+        let serving = tokio::spawn(async move {
+            server
+                .serve((server_reader, server_writer))
+                .await
+                .expect("server must negotiate")
+                .waiting()
+                .await
+        });
+        let mut client_writer = client_writer;
+        let mut client_reader = BufReader::new(client_reader);
+        client_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}\n",
+            )
+            .await
+            .expect("initialize must send");
+        read_message(&mut client_reader).await;
+        client_writer
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            )
+            .await
+            .expect("notification must send");
+        let send = super::test_support::call_tool_with_meta_at(
+            &mut client_writer,
+            &mut client_reader,
+            2,
+            "aether.task.send",
+            serde_json::json!({"agent": "tudor", "text": "work"}),
+            Some(crate::mcp::tasks::task_call_meta()),
+        )
+        .await;
+        assert_eq!(send["result"]["resultType"], "task");
+        let task_id = send["result"]["taskId"].as_str().expect("task ID");
+        assert_eq!(send["result"]["status"], "working");
+        assert!(uuid::Uuid::parse_str(task_id).is_ok());
+        let mut get_params = serde_json::json!({"taskId": task_id});
+        get_params["_meta"] = crate::mcp::tasks::task_call_meta();
+        let get = super::test_support::call_method_at(
+            &mut client_writer,
+            &mut client_reader,
+            3,
+            "tasks/get",
+            get_params,
+        )
+        .await;
+        assert_eq!(get["result"]["taskId"], task_id);
+        assert_eq!(get["result"]["status"], "working");
+        drop(client_writer);
+        drop(client_reader);
+        tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+            .await
+            .expect("server must stop with its input")
+            .expect("server task must join")
+            .expect("server must stop without an error");
+    }
+
+    #[tokio::test]
+    async fn tasks_get_survives_a_new_mcp_server_instance() {
+        use aether_store::NodeStore;
+
+        let (_host, caller) = super::test_support::caller();
+        let now = aether_core::time::unix_timestamp(std::time::SystemTime::now())
+            .expect("time");
+        let task = crate::outbox::enqueue(caller.path(), "tudor", "persist", now)
+            .expect("enqueue");
+        let later = served(caller.path(), shared_in(caller.path()));
+        let response = later
+            .mcp_get_task(&rmcp::model::GetTaskParams::new(task.task_id.clone()))
+            .expect("get task");
+        assert_eq!(response.task.task.task_id, task.task_id);
+        assert_eq!(response.task.status(), rmcp::model::TaskStatus::Working);
+        assert!(
+            NodeStore::in_dir(caller.path())
+                .expect("store")
+                .sent_task(&task.task_id)
+                .expect("read")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn stateless_discover_lists_tools_and_returns_structured_content() {
         use rmcp::ServiceExt;
         use tokio::io::{AsyncWriteExt, BufReader};
@@ -399,6 +507,10 @@ mod tests {
             .expect("server identity");
         assert_eq!(server_info["name"], "aether");
         assert_eq!(server_info["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            result["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"]
+                .is_object()
+        );
         client_writer
             .write_all(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 "#)
