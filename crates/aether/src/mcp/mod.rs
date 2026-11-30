@@ -369,7 +369,7 @@ pub(crate) fn sent_result(
                 message: None,
             })
         }
-        SentState::Failed | SentState::NotDelivered => {
+        SentState::Failed | SentState::NotDelivered | SentState::Cancelled => {
             mark_read();
             tool_error(
                 json!({

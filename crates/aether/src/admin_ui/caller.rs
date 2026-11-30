@@ -532,6 +532,7 @@ const fn sent_state(state: aether_store::SentState) -> (&'static str, Tone) {
         aether_store::SentState::Answered => ("Answered", Tone::Success),
         aether_store::SentState::Failed => ("Failed", Tone::Destructive),
         aether_store::SentState::NotDelivered => ("Not delivered", Tone::Destructive),
+        aether_store::SentState::Cancelled => ("Cancelled", Tone::Muted),
     }
 }
 

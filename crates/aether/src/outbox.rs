@@ -163,6 +163,62 @@ pub fn enqueue(
     store.sent_task(&ids.task_id).ok().flatten().ok_or(OutboxError::Unavailable)
 }
 
+/// Stops one sent task that this node owns when it still waits or works.
+/// Returns the task when a cancel frame should be sent on the wire.
+pub fn cancel_sent(
+    data_dir: &Path,
+    task_id: &str,
+    now: i64,
+) -> Result<Option<SentTask>, OutboxError> {
+    let store =
+        crate::direct::open_store(data_dir).map_err(|_| OutboxError::Unavailable)?;
+    let Some(task) = store.sent_task(task_id).map_err(|_| OutboxError::Unavailable)?
+    else {
+        return Err(OutboxError::Unavailable);
+    };
+    if !task.state.is_active() {
+        return Ok(None);
+    }
+    // A waiting task with an attempt or a lease may be on its way to the host
+    // now, so the host gets the Cancel frame too. A host that does not know
+    // the task ignores the frame.
+    let maybe_delivered = task.state == SentState::Working
+        || task.attempts > 0
+        || task.lease_until.is_some();
+    let wire = maybe_delivered.then(|| task.clone());
+    store.cancel_sent_task(task_id, now).map_err(|_| OutboxError::Unavailable)?;
+    Ok(wire)
+}
+
+/// Sends one cancel frame for a task that was already delivered. The local
+/// row is already `cancelled`; if the host is offline, one try is enough.
+pub async fn deliver_cancel(
+    data_dir: &Path,
+    task: &SentTask,
+    courier: Option<&dyn Courier>,
+) {
+    let Ok(bundle) = crate::direct::open_store(data_dir).and_then(|store| {
+        crate::direct::contact_by_endpoint(&store, &task.endpoint_id)
+    }) else {
+        return;
+    };
+    let Ok(frame) = crate::direct::cancel_frame(&task.task_id) else {
+        return;
+    };
+    let mut link = Link::default();
+    if let Some(courier) = courier {
+        let _ = courier.exchange(&bundle, &mut link, frame).await;
+        return;
+    }
+    let Some(relay) = bundle.relay_url.as_deref() else {
+        return;
+    };
+    if let Ok(courier) = RelayCourier::bind(data_dir, relay).await {
+        let _ = courier.exchange(&bundle, &mut link, frame).await;
+        courier.close().await;
+    }
+}
+
 /// Why a task is tried again later.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Delay {
@@ -1309,5 +1365,66 @@ mod tests {
         let ended = store.sent_task(&gone.task_id).expect("read").expect("exists");
         assert_eq!(ended.state, SentState::NotDelivered);
         assert_eq!(ended.reason.as_deref(), Some(super::ACCESS_ENDED));
+    }
+
+    #[test]
+    fn cancel_sent_moves_waiting_to_cancelled_without_wire() {
+        let (_host, caller) = caller();
+        let now = now();
+        let task = enqueue(caller.path(), "tudor", "work", now).expect("enqueue");
+        assert!(
+            super::cancel_sent(caller.path(), &task.task_id, now)
+                .expect("cancel")
+                .is_none()
+        );
+        let store = NodeStore::in_dir(caller.path()).expect("store");
+        let read = store.sent_task(&task.task_id).expect("read").expect("exists");
+        assert_eq!(read.state, SentState::Cancelled);
+    }
+
+    #[test]
+    fn cancel_sent_tells_the_host_about_a_waiting_task_that_is_in_delivery() {
+        let (_host, caller) = caller();
+        let now = now();
+        let task = enqueue(caller.path(), "tudor", "work", now).expect("enqueue");
+        NodeStore::in_dir(caller.path())
+            .expect("store")
+            .claim_sent_task(&task.task_id, now, now + 60)
+            .expect("claim")
+            .expect("the waiting task must be claimed");
+        let wire = super::cancel_sent(caller.path(), &task.task_id, now)
+            .expect("cancel")
+            .expect("a task in delivery must get a Cancel frame");
+        assert_eq!(wire.task_id, task.task_id);
+    }
+
+    #[tokio::test]
+    async fn deliver_cancel_sends_one_cancel_frame_for_working() {
+        let (_host, caller) = caller();
+        let now = now();
+        let task = enqueue(caller.path(), "tudor", "work", now).expect("enqueue");
+        NodeStore::in_dir(caller.path())
+            .expect("store")
+            .record_sent_attempt(
+                &task.task_id,
+                None,
+                &aether_store::SentAttempt {
+                    state: SentState::Working,
+                    reason: None,
+                    host_state: None,
+                    answer: None,
+                    last_event_sequence: 1,
+                    next_attempt_at: now,
+                },
+                now,
+            )
+            .expect("record");
+        let courier = Scripted::with(Vec::new());
+        let wire = super::cancel_sent(caller.path(), &task.task_id, now)
+            .expect("cancel")
+            .expect("working");
+        super::deliver_cancel(caller.path(), &wire, Some(courier.as_ref())).await;
+        assert_eq!(courier.requests().len(), 1);
+        assert_eq!(courier.requests()[0].kind, FrameKind::Cancel);
     }
 }

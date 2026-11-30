@@ -69,6 +69,7 @@ pub const NODE_MIGRATIONS: &[&str] = &[
     include_str!("../migrations/node/017_drop_unused_grants.sql"),
     include_str!("../migrations/node/018_task_caller_ids.sql"),
     include_str!("../migrations/node/019_hub_approval_access_group.sql"),
+    include_str!("../migrations/node/020_sent_task_cancelled.sql"),
 ];
 
 pub const NODE_DATABASE: &str = "node.sqlite";
