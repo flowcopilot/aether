@@ -85,12 +85,16 @@ relay and hub URLs, your hub name, invites, and direct access. Use
 `running_tasks`) or the task folder root.
 A new task folder root or a higher limit waits until you confirm it under
 Pending changes on the Advanced page. Policy changes need a node restart.
+An MCP client that supports URL elicitation on protocol 2026-07-28 opens
+the local Aether page for those confirmations instead of telling the agent to ask
+you in chat. Older clients still get the text result.
 `aether.settings.set_relay` changes a running node at once, and
 `aether.settings.set_hub` takes effect on the next hub request. The `aether.name.*`, `aether.invites.*`, `aether.access.list`
 and `aether.access.revoke` tools cover the matching actions on the Sharing
 page. On a node without an agent type, a first `aether.name.set` makes a
 personal agent: claim a service agent on the page. `aether.access.request`
-only prepares a request (see [Access requests](#access-requests)).
+only prepares a request (see [Access requests](#access-requests)). With URL
+elicitation, the client opens the caller page so you can confirm it there.
 Connect-code invites and direct-access revocation require a running node.
 
 ## Connect two people
