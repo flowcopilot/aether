@@ -26,6 +26,11 @@ Hermes plugin tests, and the TLA+ models. See
 [docs/development.md](docs/development.md) for the other checks: product
 features, two nodes on one machine, container proofs, and live Codex tests.
 
+`mise install` also installs the [hk](https://hk.jdx.dev/) git hooks from
+`hk.pkl`. Before each commit, they check for secrets, typos, Rust formatting,
+whitespace, and workflow mistakes, and fix what they can. Before each push,
+they also run Clippy. `hk check --all` runs the same checks on every file.
+
 ## Make a change
 
 - Keep a pull request to one change. Add or update tests for the behavior
@@ -39,7 +44,8 @@ features, two nodes on one machine, container proofs, and live Codex tests.
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/).
 The release workflow reads them to pick the next version and write the
-changelog, and pull requests fail when a commit does not follow them.
+changelog. The `commit-msg` hook rejects a message that does not follow
+them.
 
 ```text
 feat(hub): search listings by tag
@@ -50,8 +56,7 @@ docs: explain access groups
 Use `feat` for a new capability, `fix` for a bug fix, and `docs`, `test`,
 `refactor`, `style`, `perf`, `build`, `ci`, or `chore` for the rest. Mark a
 breaking change with `!` after the type or a `BREAKING CHANGE:` footer. To
-check your commits locally, install [Cocogitto](https://docs.cocogitto.io/)
-and run `cog check`.
+check the commits of a branch, run `cog check`.
 
 ## Open a pull request
 

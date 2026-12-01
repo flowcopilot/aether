@@ -1,0 +1,54 @@
+amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Builtins.pkl"
+
+// Vendored agent skills, generated files and applied migrations.
+// Rewriting a migration changes its checksum.
+local generated = List(".agents/**", "CHANGELOG.md", "crates/aether-store/migrations/**")
+
+steps {
+    // Tier 1: gatekeepers. They never change files.
+    ["check-merge-conflict"] = Builtins.check_merge_conflict
+    ["check-added-large-files"] = (Builtins.check_added_large_files) { exclude = generated }
+    ["detect-private-key"] = Builtins.detect_private_key
+    ["gitleaks"] = Builtins.gitleaks
+
+    // Tier 2: content fixers. typos reads every text file, so it runs alone.
+    ["typos"] = (Builtins.typos) { exclusive = true }
+    ["jactionlint"] = Builtins.jactionlint
+
+    // Tier 3: formatters.
+    // The root Cargo.toml is a virtual manifest, so cargo fmt needs --all.
+    ["cargo-fmt"] = (Builtins.cargo_fmt) {
+        workspace_indicator = null
+        check = "cargo fmt --all -- --check"
+        check_list_files = "cargo fmt --all -- --check --files-with-diff"
+        fix = "cargo fmt --all"
+    }
+
+    // Tier 4: whitespace in every file, after the formatters.
+    ["hygiene"] = new Group {
+        steps {
+            ["trailing-whitespace"] = (Builtins.trailing_whitespace) { exclude = generated }
+            ["newlines"] = (Builtins.newlines) { exclude = generated }
+        }
+    }
+}
+
+hooks {
+    ["commit-msg"] {
+        steps {
+            // The same rules as cog.toml, which `cog bump` uses for releases.
+            ["cocogitto"] = Builtins.cocogitto_commit_msg
+        }
+    }
+    ["pre-push"] {
+        steps {
+            ...module.steps
+            // Too slow for each commit. The same flags as `mise run lint`.
+            ["cargo-clippy"] = (Builtins.cargo_clippy) {
+                check = "cargo clippy --workspace --all-targets --quiet -- -D warnings"
+                fix = null
+            }
+        }
+    }
+}

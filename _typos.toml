@@ -1,0 +1,13 @@
+[files]
+# Commit hashes, test vectors and vendored agent skills.
+extend-exclude = ["CHANGELOG.md", "protocol/hub/vectors.json", ".agents/"]
+
+[default.extend-words]
+# "fade out" in the promo film engine.
+fo = "fo"
+# A search prefix in the hub agent-search feature.
+caf = "caf"
+# "look-alikes" in the RFC 8628 user code comment.
+alikes = "alikes"
+# Banca Transilvania, a Romanian bank.
+Transilvania = "Transilvania"
