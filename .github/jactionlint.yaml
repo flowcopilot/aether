@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/jactionlint/main/schema/jactionlint-config.json
+ignores:
+  - rule: adhoc-packages
+    file: .github/workflows/docs.yml
+    job: build
+    reason: docs/package-lock.json needs the npm version that mise.toml pins, and setup-node has no npm version input
+  - rule: checkout-static-credentials
+    file: .github/workflows/release.yml
+    job: homebrew
+    reason: the deploy key can push only to the Homebrew tap repository
