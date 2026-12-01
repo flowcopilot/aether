@@ -305,4 +305,3 @@ The people table shows each caller's last task and when the access ends. Open
 **Revoke** asks once more, then removes the grant from the running node. A
 running task still finishes; the next task from that caller fails with
 `permission denied`, and a restart does not restore the grant.
-
