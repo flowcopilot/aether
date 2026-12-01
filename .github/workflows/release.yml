@@ -22,7 +22,8 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A new push to a pull request stops the older run. Releases always finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   commits:
@@ -38,6 +39,25 @@ jobs:
         uses: cocogitto/cocogitto-action@9a9fe03b31c47444290c0d7f9b1ee1b44ee13f20 # v4.1.0
         with:
           command: check
+
+  # Pull requests build one target. The full matrix and the install and
+  # packaging checks run only when a release is made.
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and check the binary
+        run: |
+          cargo build --release --locked -p aether
+          target/release/aether --help
 
   version:
     if: github.event_name == 'workflow_dispatch'
@@ -80,8 +100,6 @@ jobs:
 
   build:
     needs: version
-    # Pull requests skip `version` and build the pull request head.
-    if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -127,7 +145,8 @@ jobs:
       - name: Check Cargo installation
         shell: bash
         run: |
-          cargo install --path crates/aether --locked --target "$TARGET" --root "$RUNNER_TEMP/cargo-install"
+          # The shared target directory lets the install use the build above.
+          cargo install --path crates/aether --locked --target "$TARGET" --target-dir target --root "$RUNNER_TEMP/cargo-install"
           "$RUNNER_TEMP/cargo-install/bin/aether" --help
       - name: Package
         shell: bash
@@ -151,7 +170,6 @@ jobs:
 
   assemble:
     needs: [version, build]
-    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
