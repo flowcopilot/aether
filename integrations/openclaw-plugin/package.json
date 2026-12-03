@@ -26,20 +26,23 @@
     }
   },
   "devDependencies": {
-    "openclaw": "2026.10.9",
+    "openclaw": "2026.10.10",
     "typescript": "^7.0.2"
   },
   "scripts": {
+    "postinstall": "node scripts/patch-openclaw-tar.mjs",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --test test/"
   },
   "overrides": {
+    "cross-spawn": "7.1.2",
+    "standardwebhooks": "1.1.1",
     "undici@8.11.2": "8.12.2",
     "npm": "12.2.2",
     "minimatch@10.2.6": "11.0.8",
     "openclaw": {
-      "tar": "7.5.24",
+      "tar": "8.0.2",
       "ws": "8.23.0"
     },
     "zod@4.6.5": "4.6.6"
