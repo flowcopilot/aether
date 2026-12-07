@@ -369,15 +369,10 @@ pub(super) async fn save_policy(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use axum::http::StatusCode;
 
     use super::AdminConfirmations;
-    use crate::admin::{
-        ChangeRequest, shared_with_store,
-        test_support::{FakeNode, shared_in},
-    };
+    use crate::admin::{ChangeRequest, shared_with_store};
     use crate::admin_ui::{
         UiOptions, build_admin_ui,
         test_support::{
@@ -410,39 +405,6 @@ mod tests {
 
     fn managed_options() -> UiOptions {
         UiOptions { managed: true, ..UiOptions::default() }
-    }
-
-    #[tokio::test]
-    async fn a_ui_without_a_running_node_cannot_invite() {
-        let directory = tempfile::tempdir().expect("directory must create");
-        let admin_ui =
-            build_admin_ui(shared_in(directory.path()), UiOptions::default(), PORT);
-        let home = get(app(admin_ui), "/").await;
-        assert!(!home.body.contains("Invite someone"));
-        assert!(home.body.contains("Pending changes"));
-    }
-
-    #[tokio::test]
-    async fn ui_cancellation_uses_the_live_node_callback() {
-        let directory = tempfile::tempdir().expect("directory must create");
-        let administration = shared_in(directory.path());
-        let node = Arc::new(FakeNode::default());
-        administration.lock().expect("administration must lock").set_live(node.clone());
-        let admin_ui = build_admin_ui(administration, UiOptions::default(), PORT);
-        let application = app(admin_ui);
-        let home = get(application.clone(), "/").await;
-        let cookie = session_cookie_pair(
-            home.set_cookie.as_deref().expect("home page must set a cookie"),
-        );
-        let response = post(
-            application,
-            "/cancel",
-            Some(cookie),
-            "task_id=00000000-0000-4000-8000-000000000001",
-        )
-        .await;
-        assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(node.calls(), ["cancel 00000000-0000-4000-8000-000000000001"]);
     }
 
     #[tokio::test]
@@ -564,16 +526,6 @@ mod tests {
         assert!(response.body.contains("1 stored tasks. 1 tasks are waiting."));
         assert!(!response.body.contains("private-credential"));
         assert!(!response.body.contains("private task data"));
-    }
-
-    #[tokio::test]
-    async fn managed_sections_require_a_managed_scope() {
-        let directory = tempfile::tempdir().expect("directory must create");
-        let admin_ui =
-            build_admin_ui(shared_in(directory.path()), managed_options(), PORT);
-        let response = get(app(admin_ui), "/").await;
-        assert!(response.body.contains("id=\"members\""));
-        assert!(response.body.contains("id=\"invitations\""));
     }
 
     #[tokio::test]

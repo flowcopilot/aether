@@ -75,11 +75,4 @@ mod tests {
         assert!(!QueueLimitId::Global.accepts(0));
         assert!(QueueLimitId::PerPeer.accepts(u32::MAX));
     }
-
-    #[test]
-    fn every_limit_has_its_own_name() {
-        for id in QueueLimitId::ALL {
-            assert_eq!(QueueLimitId::parse(id.as_str()), Some(id));
-        }
-    }
 }

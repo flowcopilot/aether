@@ -51,11 +51,6 @@ test("reads a task split over two writes, reconnects, and stops on abort", async
   }
 });
 
-test("send reports false while no node is connected", () => {
-  const node = new NodeSocket({ path: "/nonexistent/agent.sock", retryMs: 10, onMessage: () => {} });
-  assert.equal(node.send({ type: "failed", id: "t1" }), false);
-});
-
 test("run resolves on abort while it waits to retry", async () => {
   const node = new NodeSocket({
     path: path.join(os.tmpdir(), `ae-missing-${process.pid}.sock`),

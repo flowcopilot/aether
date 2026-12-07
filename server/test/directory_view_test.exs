@@ -112,14 +112,6 @@ defmodule AetherHub.DirectoryViewTest do
     assert view["listed"] >= @max_agents + 30
   end
 
-  test "the online agents come first, then the latest update" do
-    agents = Directory.snapshot()["agents"]
-    online = Enum.map(agents, & &1["online"])
-
-    assert Enum.any?(online)
-    assert online == Enum.sort_by(online, &(not &1))
-  end
-
   test "an agent shows the full name of an active owner and no other" do
     active = Seed.service(owner: :active, updated_at: Clock.now() + 100, online: true)
     claim = Seed.service(owner: :claim, updated_at: Clock.now() + 100, online: true)

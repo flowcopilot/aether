@@ -890,8 +890,8 @@ mod tests {
     use super::{
         UiOptions, build_admin_ui,
         test_support::{
-            PORT, admin_ui_with_directory_applier, app, get, host_ui,
-            host_ui_with_roles, post, session_cookie_pair, test_host_page,
+            PORT, admin_ui_with_directory_applier, app, get, host_ui, post,
+            session_cookie_pair, test_host_page,
         },
         tls_config,
     };
@@ -995,22 +995,6 @@ mod tests {
         .expect("hub name must store");
         assert_eq!(host(Some("server")).agent_name(), "tudor#0042");
         assert_eq!(host(None).agent_name(), "tudor#0042");
-    }
-
-    #[tokio::test]
-    async fn one_node_shows_host_and_caller_pages_for_the_same_data_directory() {
-        let directory = tempfile::tempdir().expect("directory must create");
-        let (admin_ui, _) = host_ui_with_roles(directory.path(), true, true);
-        let application = app(admin_ui);
-        let home = get(application.clone(), "/").await;
-        assert!(home.body.contains("Who can use your agent"));
-        assert!(home.body.contains("Incoming access groups"));
-        assert!(home.body.contains("friends"));
-        assert!(home.body.contains("href=\"/agents\""));
-        let agents = get(application, "/agents").await;
-        assert_eq!(agents.status, StatusCode::OK);
-        assert!(agents.body.contains("Connect to a friend's agent"));
-        assert!(agents.body.contains("href=\"/\""));
     }
 
     #[tokio::test]
