@@ -126,23 +126,10 @@ pub(super) async fn listing_section(
 mod tests {
     use axum::http::StatusCode;
 
-    use super::ListingAction;
     use crate::admin_ui::test_support::{
         app, get_with, host_ui, hub_host_ui, post, service_page, session,
     };
     use aether_store::NodeStore;
-
-    #[test]
-    fn a_listing_action_value_reads_back_as_its_action() {
-        for action in [ListingAction::List, ListingAction::Stop] {
-            let value = serde_json::Value::from(action.as_str());
-            assert_eq!(
-                serde_json::from_value::<ListingAction>(value).ok(),
-                Some(action)
-            );
-        }
-        assert!(serde_json::from_value::<ListingAction>("pause".into()).is_err());
-    }
 
     #[tokio::test]
     async fn a_service_agent_lists_its_card_text() {

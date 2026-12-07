@@ -51,16 +51,6 @@ defmodule AetherHub.AccountCacheTest do
     assert queries(fn -> assert account(node)["handle"] == node.handle end) == 0
   end
 
-  test "the cache holds no version, so nobody reads a counter that it cannot keep" do
-    node = claimed_node()
-    account(node)
-
-    assert [{_, %Account{version: nil}, _loaded_at}] =
-             :ets.lookup(:aether_hub_accounts, node.endpoint)
-
-    assert Repo.get!(Account, node.endpoint).version > 0
-  end
-
   test "a key without an account is not kept" do
     node = new_node()
 

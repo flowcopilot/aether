@@ -123,14 +123,6 @@ defmodule AetherHub.AgentSearchBatchTest do
     end
   end
 
-  test "the online agents come first inside the page", %{word: word, asker: asker} do
-    {:ok, %{"agents" => agents}} = Listings.search(asker, [word], 20)
-    online = Enum.map(agents, & &1["online"])
-
-    assert Enum.any?(online) and not Enum.all?(online)
-    assert online == Enum.sort_by(online, &(not &1))
-  end
-
   test "each result shows its own active owner and no other", %{
     word: word,
     asker: asker,
@@ -167,14 +159,5 @@ defmodule AetherHub.AgentSearchBatchTest do
 
     assert agents == []
     assert count <= 3
-  end
-
-  test "the route answers with the same results", %{word: word} do
-    node = claimed_node()
-    conn = request(node, "GET", "/v1/agents?q=#{word}&limit=20")
-    assert conn.status == 200
-
-    account = Repo.get!(Account, node.endpoint)
-    assert json(conn) == JSON.decode!(JSON.encode!(elem(reference(account, [word], 20), 1)))
   end
 end

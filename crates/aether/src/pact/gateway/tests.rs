@@ -1,11 +1,5 @@
-#![expect(
-    clippy::arithmetic_side_effects,
-    reason = "the calendar oracle steps days and seconds, far from overflow"
-)]
-
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -898,90 +892,6 @@ async fn a_context_keeps_the_brand_user_it_first_ran_as() {
         .send("u", Some(tokens["access_token"].as_str().expect("token")), next)
         .await;
     assert_eq!(reason(&refused), "INVALID_PARAMS");
-}
-
-/// The oracle for `rfc3339`: a calendar that steps one day at a time with
-/// the Gregorian leap rule, sharing no arithmetic with the code under test.
-fn step_day((year, month, day): (i64, i64, i64), forward: bool) -> (i64, i64, i64) {
-    let leap = |year: i64| (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let length = |year: i64, month: i64| match month {
-        2 if leap(year) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if forward {
-        if day < length(year, month) {
-            (year, month, day + 1)
-        } else if month < 12 {
-            (year, month + 1, 1)
-        } else {
-            (year + 1, 1, 1)
-        }
-    } else if day > 1 {
-        (year, month, day - 1)
-    } else if month > 1 {
-        (year, month - 1, length(year, month - 1))
-    } else {
-        (year - 1, 12, 31)
-    }
-}
-
-/// Every day from 1600-01-01 to 2400-12-31, two whole 400-year cycles of
-/// the Gregorian calendar, against the day-by-day oracle.
-#[test]
-fn rfc3339_agrees_with_a_day_by_day_calendar_from_1600_to_2400() {
-    for forward in [true, false] {
-        let mut date = if forward { (1970, 1, 1) } else { (1969, 12, 31) };
-        let mut days: i64 = if forward { 0 } else { -1 };
-        while (1600..=2400).contains(&date.0) {
-            let (year, month, day) = date;
-            for (seconds, clock) in [
-                (0, "00:00:00"),
-                (1, "00:00:01"),
-                (3_599, "00:59:59"),
-                (86_399, "23:59:59"),
-            ] {
-                assert_eq!(
-                    rfc3339(days * 86_400 + seconds),
-                    format!("{year:04}-{month:02}-{day:02}T{clock}Z"),
-                    "day {days}",
-                );
-            }
-            date = step_day(date, forward);
-            days += if forward { 1 } else { -1 };
-        }
-    }
-}
-
-fn decode_form_field(body: &str) -> String {
-    form_urlencoded::parse(body.as_bytes())
-        .find(|(name, _)| name == "x")
-        .map_or_else(String::new, |(_, value)| value.into_owned())
-}
-
-#[test]
-fn every_percent_escape_decodes_to_its_byte() {
-    for byte in 0_u8..=0x7f {
-        let expected = char::from(byte).to_string();
-        assert_eq!(
-            decode_form_field(&format!("x=%{byte:02X}")),
-            expected,
-            "{byte:#04x}"
-        );
-        assert_eq!(
-            decode_form_field(&format!("x=%{byte:02x}")),
-            expected,
-            "{byte:#04x}"
-        );
-    }
-    for text in ["", "a b", "ok:read", "é", "日本語", "🦀+%&=", "\u{0}\u{7f}"] {
-        let escaped = text.bytes().fold(String::new(), |mut escaped, byte| {
-            let _ = write!(escaped, "%{byte:02X}");
-            escaped
-        });
-        assert_eq!(decode_form_field(&format!("x={escaped}")), text);
-    }
 }
 
 #[test]

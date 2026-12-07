@@ -51,7 +51,11 @@ pub(super) fn host_ui_with_mode(
     data_dir: &std::path::Path,
     task_folder_mode: bool,
 ) -> (AdminUi, Arc<FakeNode>) {
-    host_ui_with_roles(data_dir, task_folder_mode, false)
+    let (administration, node) = test_administration(data_dir);
+    let page = test_host(data_dir, Arc::new(std::sync::Mutex::new(Vec::new())))
+        .with_task_folder_mode(task_folder_mode);
+    let options = UiOptions { page: Some(Arc::new(page)), ..UiOptions::default() };
+    (build_admin_ui(administration, options, PORT), node)
 }
 
 /// An administration service whose changes reach the returned fake
@@ -63,21 +67,6 @@ pub(super) fn test_administration(
     let node = Arc::new(FakeNode::default().with_workspace("/start"));
     administration.lock().expect("administration must lock").set_live(node.clone());
     (administration, node)
-}
-
-pub(super) fn host_ui_with_roles(
-    data_dir: &std::path::Path,
-    task_folder_mode: bool,
-    caller: bool,
-) -> (AdminUi, Arc<FakeNode>) {
-    let (administration, node) = test_administration(data_dir);
-    let mut page = test_host(data_dir, Arc::new(std::sync::Mutex::new(Vec::new())))
-        .with_task_folder_mode(task_folder_mode);
-    if caller {
-        page = page.with_caller(true);
-    }
-    let options = UiOptions { page: Some(Arc::new(page)), ..UiOptions::default() };
-    (build_admin_ui(administration, options, PORT), node)
 }
 
 /// Each relay switch as (from, to).

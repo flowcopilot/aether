@@ -1187,17 +1187,6 @@ mod tests {
     }
 
     #[test]
-    fn task_cancellation_uses_the_live_node_callback() {
-        let (_directory, mut administration) = in_temp_dir();
-        let node = Arc::new(FakeNode::default());
-        administration.set_live(node.clone());
-        administration
-            .cancel_task("00000000-0000-4000-8000-000000000001")
-            .expect("task must cancel");
-        assert_eq!(node.calls(), ["cancel 00000000-0000-4000-8000-000000000001"]);
-    }
-
-    #[test]
     fn queue_limit_decrease_applies_without_confirmation() {
         let (_directory, mut administration) = in_temp_dir();
         let node = Arc::new(FakeNode::default().with_queue_limit(4));

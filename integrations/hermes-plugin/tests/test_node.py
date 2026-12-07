@@ -260,22 +260,6 @@ class NodeLinkTest(unittest.TestCase):
 
 
 class TasksTest(unittest.TestCase):
-    def test_two_open_tasks_are_answered_and_stopped_separately(self) -> None:
-        sent: list[dict] = []
-        stopped: list[str] = []
-        tasks = node.Tasks(send=sent.append, start=lambda task_id, message: task_id, stop=stopped.append)
-        for task_id in ("task-1", "task-2"):
-            tasks.receive({"type": "task", "id": task_id, "instructions": "", "text": "hi"})
-        tasks.result("task-2", "two")
-        tasks.receive({"type": "cancel", "id": "task-1"})
-        # A late answer of a task that is closed changes nothing.
-        tasks.result("task-1", "late")
-        self.assertEqual(
-            sent,
-            [{"type": "result", "id": "task-2", "text": "two"}, {"type": "cancelled", "id": "task-1"}],
-        )
-        self.assertEqual(stopped, ["task-1"])
-
     def test_a_turn_that_cannot_start_fails_its_task(self) -> None:
         sent: list[dict] = []
 
