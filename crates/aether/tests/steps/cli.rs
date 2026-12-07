@@ -6,6 +6,7 @@
 
 mod contacts;
 mod control;
+mod help;
 mod mcp;
 mod node;
 
