@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import queue
+import select
 import subprocess
 import threading
 import time
@@ -22,6 +24,8 @@ from typing import Any, Optional
 
 _PROTOCOL_VERSION = "2025-06-18"
 _PLUGIN = Path(__file__).resolve().parent
+_MAX_REPLY_BYTES = 8 * 1024 * 1024
+_QUEUED_LINES = 4
 
 
 class McpError(Exception):
@@ -39,7 +43,8 @@ class _Server:
         self._command = command
         self.lock = threading.Lock()
         self._process: Optional[subprocess.Popen] = None
-        self._lines: "queue.Queue[Optional[bytes]]" = queue.Queue()
+        self._closed: Optional[threading.Event] = None
+        self._lines: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=_QUEUED_LINES)
         self._next_id = 0
 
     def request(self, method: str, params: dict[str, Any], deadline: float) -> dict:
@@ -67,19 +72,48 @@ class _Server:
             )
         except OSError as error:
             raise McpError(f"cannot start {self._command[0]}: {error}") from error
-        lines: "queue.Queue[Optional[bytes]]" = queue.Queue()
+        lines: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=_QUEUED_LINES)
+        closed = threading.Event()
+
+        def enqueue(line: Optional[bytes]) -> None:
+            while not closed.is_set():
+                try:
+                    lines.put(line, timeout=0.1)
+                    return
+                except queue.Full:
+                    continue
 
         def read() -> None:
             assert process.stdout is not None
+            buffer = bytearray()
             try:
-                for line in process.stdout:
-                    lines.put(line)
-            except (OSError, ValueError):
+                with process.stdout as stdout:
+                    fd = stdout.fileno()
+                    poller = select.poll()
+                    poller.register(fd, select.POLLIN)
+                    while not closed.is_set():
+                        if not poller.poll(100):
+                            continue
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            return
+                        parts = chunk.split(b"\n")
+                        buffer.extend(parts[0])
+                        if len(buffer) >= _MAX_REPLY_BYTES:
+                            return
+                        if len(parts) > 1:
+                            enqueue(bytes(buffer))
+                            for line in parts[1:-1]:
+                                enqueue(line)
+                            buffer = bytearray(parts[-1])
+            except OSError:
                 pass
-            lines.put(None)
+            finally:
+                enqueue(None)
 
         threading.Thread(target=read, name="aether-mcp", daemon=True).start()
         self._process = process
+        self._closed = closed
         self._lines = lines
         try:
             request_id = self._request("initialize", {
@@ -104,8 +138,9 @@ class _Server:
         try:
             request_id = self._request(method, params)
         except OSError as error:
-            # Nothing reached the server, so the call can go to a new process.
-            raise _Stale() from error
+            # A write can fail after part of the call was sent. Do not retry.
+            self.close()
+            raise McpError("could not write to the Aether MCP server") from error
         try:
             return self._response(request_id, deadline)
         except BaseException:
@@ -139,12 +174,21 @@ class _Server:
             except ValueError:
                 continue
             if isinstance(message, dict) and message.get("id") == request_id:
+                if "error" in message:
+                    if "result" in message or not isinstance(message["error"], dict):
+                        raise McpError("invalid error from the Aether MCP server")
+                elif not isinstance(message.get("result"), dict):
+                    raise McpError("invalid result from the Aether MCP server")
                 return message
 
     def close(self, wait: float = 0) -> None:
         """Stops the process. It waits ``wait`` seconds for a clean exit,
         then kills it."""
         process, self._process = self._process, None
+        closed, self._closed = self._closed, None
+        if closed is not None:
+            closed.set()
+            self._lines = queue.Queue(maxsize=_QUEUED_LINES)
         if process is None:
             return
         try:
@@ -163,11 +207,6 @@ class _Server:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-        if process.stdout is not None:
-            try:
-                process.stdout.close()
-            except OSError:
-                pass
 
 
 _servers: dict[tuple[str, ...], _Server] = {}
@@ -212,7 +251,9 @@ def list_tools(command: list[str], timeout: float = 30.0) -> list[dict]:
     reply = _request(command, "tools/list", {}, timeout)
     if "error" in reply:
         raise McpError("the Aether MCP server did not list its tools")
-    tools = (reply.get("result") or {}).get("tools") or []
+    tools = reply["result"].get("tools")
+    if not isinstance(tools, list):
+        raise McpError("invalid tool list from the Aether MCP server")
     return [tool for tool in tools if isinstance(tool, dict) and isinstance(tool.get("name"), str)]
 
 
@@ -225,12 +266,15 @@ def call_tool(
     """Runs ``tool`` and returns ``(is_error, text)``."""
     reply = _request(command, "tools/call", {"name": tool, "arguments": arguments}, timeout)
     if "error" in reply:
-        message = (reply.get("error") or {}).get("message") or "unknown error"
+        message = reply["error"].get("message") or "unknown error"
         return True, str(message)
-    result = reply.get("result") or {}
+    result = reply["result"]
+    content = result.get("content", [])
+    if not isinstance(content, list):
+        raise McpError("invalid tool reply from the Aether MCP server")
     text = "\n".join(
         str(part.get("text", ""))
-        for part in result.get("content") or []
+        for part in content
         if isinstance(part, dict) and part.get("type") == "text"
     )
     return bool(result.get("isError")), text

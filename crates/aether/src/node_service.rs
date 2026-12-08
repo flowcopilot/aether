@@ -1,7 +1,9 @@
 use std::{
     collections::BTreeMap,
+    future::Future,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 use aether_core::{ScopeKind, TrustProvider};
@@ -205,6 +207,35 @@ where
     }
 }
 
+/// A synchronous admin client waits only this long for a network change.
+const NETWORK_CHANGE_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn wait_for_network<T: Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    future: impl Future<Output = T> + Send + 'static,
+) -> Result<T, AdminError> {
+    let wait = || {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let work = runtime.spawn(async move {
+            let _ = sender.send(future.await);
+        });
+        receiver.recv_timeout(NETWORK_CHANGE_TIMEOUT).map_err(|_| {
+            work.abort();
+            AdminError::Store
+        })
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(current)
+            if current.runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            tokio::task::block_in_place(wait)
+        }
+        Ok(current) if current.id() == runtime.id() => Err(AdminError::Store),
+        _ => wait(),
+    }
+}
+
 /// The node that `aether node serve` runs, as the administration sees it.
 ///
 /// The parts that start after the service — the endpoint, the directory
@@ -218,6 +249,7 @@ pub struct RunningNode<T, P> {
     endpoint: OnceLock<(iroh::Endpoint, tokio::runtime::Handle)>,
     directory: OnceLock<Arc<DirectoryPublication>>,
     outbox: OnceLock<Arc<tokio::sync::Notify>>,
+    relay_change: Mutex<()>,
 }
 
 impl<T, P> RunningNode<T, P> {
@@ -229,6 +261,7 @@ impl<T, P> RunningNode<T, P> {
             endpoint: OnceLock::new(),
             directory: OnceLock::new(),
             outbox: OnceLock::new(),
+            relay_change: Mutex::new(()),
         }
     }
 
@@ -277,11 +310,7 @@ impl<T, P> RunningNode<T, P> {
             return Err(AdminError::Unsupported(kind));
         };
         let future = publish(Arc::clone(publication), endpoint.id().to_string());
-        let (sender, receiver) = std::sync::mpsc::channel();
-        runtime.spawn(async move {
-            let _ = sender.send(future.await);
-        });
-        receiver.recv().map_err(|_| AdminError::Store)
+        wait_for_network(runtime, future)
     }
 }
 
@@ -378,27 +407,38 @@ where
     }
 
     fn set_relay(&self, relay: Option<String>) -> Result<(), AdminError> {
+        if relay
+            .as_deref()
+            .is_some_and(|url| !crate::transport::relay::valid_relay_url(url))
+        {
+            return Err(AdminError::InvalidField("relay"));
+        }
         let (endpoint, runtime) =
             self.endpoint.get().ok_or(AdminError::Unsupported("relay"))?;
+        let _setting = self.relay_change.lock().map_err(|_| AdminError::Store)?;
         let previous =
             crate::settings::setting::<crate::transport::relay::ActiveRelay>(
                 &self.data_dir,
             )
             .map_err(|_| AdminError::Store)?;
-        runtime
-            .block_on(crate::transport::relay::apply_relay(
-                &self.data_dir,
+        let endpoint = endpoint.clone();
+        let data_dir = self.data_dir.clone();
+        wait_for_network(runtime, async move {
+            crate::transport::relay::apply_relay(
+                &data_dir,
                 &relay,
                 crate::transport::switch_relay(
-                    endpoint,
+                    &endpoint,
                     previous.as_deref(),
                     relay.as_deref(),
                 ),
-            ))
-            .map_err(|error| match error {
-                crate::transport::TransportError::Io => AdminError::Store,
-                _ => AdminError::InvalidField("relay"),
-            })
+            )
+            .await
+        })?
+        .map_err(|error| match error {
+            crate::transport::TransportError::Io => AdminError::Store,
+            _ => AdminError::InvalidField("relay"),
+        })
     }
 
     fn wake_outbox(&self) -> Result<(), AdminError> {

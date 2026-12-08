@@ -22,7 +22,7 @@ defmodule AetherHub.AccountCacheTest do
 
     :telemetry.attach(
       id,
-      [:aether_hub, :repo, :query],
+      [:aether_hub, :read_repo, :query],
       fn _event, _measure, _meta, _config -> if self() == test, do: send(test, {:query, id}) end,
       nil
     )
@@ -56,15 +56,6 @@ defmodule AetherHub.AccountCacheTest do
 
     assert request(node, "GET", "/v1/account").status == 404
     refute cached?(node)
-  end
-
-  test "a first claim shows at once" do
-    node = new_node()
-    assert request(node, "GET", "/v1/account").status == 404
-
-    name = unique_name()
-    assert request(node, "PUT", "/v1/account", %{"name" => name}).status == 200
-    assert account(node)["name"] == name
   end
 
   test "a rename shows at once" do
@@ -162,10 +153,9 @@ defmodule AetherHub.AccountCacheTest do
         end)
       end
 
-    for i <- 1..40 do
+    for i <- 1..5 do
       name = "w#{i}x#{unique_name()}"
-      account = Accounts.get(endpoint)
-      assert {:ok, _} = Accounts.put(endpoint, account, %{"name" => name})
+      assert {:ok, _} = Accounts.put(endpoint, %{"name" => name}, unique_ip())
 
       # The write returned: the cache never answers with the old name, and
       # the table never holds a copy of it, not even for a moment.

@@ -8,7 +8,7 @@ FROM node:26-trixie-slim AS plugin
 WORKDIR /plugin
 COPY package.json package-lock.json tsconfig.json ./
 COPY scripts ./scripts
-RUN npm ci --no-audit --no-fund
+RUN npm ci --no-audit --no-fund && npm run patch:dev-archives
 COPY index.ts ./
 COPY src ./src
 RUN npm run build
@@ -25,8 +25,10 @@ COPY e2e/mock-model.mjs e2e/run-host.sh e2e/openclaw.json /opt/e2e/
 # Install the plugin first: the config names the aether channel, which is
 # unknown until the plugin is installed.
 RUN ln -s /opt/openclaw/node_modules/.bin/openclaw /usr/local/bin/openclaw \
- && openclaw plugins install --link /opt/aether-plugin --force --accept-capabilities \
- && cp /opt/e2e/openclaw.json /root/.openclaw/openclaw.json \
+ && install -d -o node -g node /state
+USER node
+RUN openclaw plugins install --link /opt/aether-plugin --force --accept-capabilities \
+ && cp /opt/e2e/openclaw.json /home/node/.openclaw/openclaw.json \
  && openclaw plugins enable aether --accept-capabilities \
  && openclaw config validate
 ENTRYPOINT ["sh", "/opt/e2e/run-host.sh"]

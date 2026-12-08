@@ -11,8 +11,8 @@ defmodule AetherHub.Listings do
 
   import Ecto.Query
 
-  alias AetherHub.{Account, Clock, Contacts, Json, Listing, Names, OwnerLinks, Params}
-  alias AetherHub.{Presence, Protocol, Repo, Signed}
+  alias AetherHub.{Account, Accounts, Clock, Contacts, Json, Listing, Names, OwnerLinks, Params}
+  alias AetherHub.{Presence, Protocol, ReadRepo, Repo, Signed}
 
   @max_seconds Protocol.limit(:listing_max_days) * 86_400
   @max_bytes Protocol.limit(:listing_max_bytes)
@@ -36,10 +36,12 @@ defmodule AetherHub.Listings do
   Keeps the listing in `body` for the service agent `account`, and updates
   the search index in the same transaction.
   """
-  def put(%Account{kind: @service, endpoint: endpoint} = account, body) do
-    with {:ok, text, bytes, signature, expires_at} <- signed_body(endpoint, body),
-         {:ok, fields} <- parse(bytes, Account.full_name(account)) do
+  def put(%Account{kind: @service, endpoint: endpoint}, body) do
+    with {:ok, text, bytes, signature, expires_at} <- signed_body(endpoint, body) do
       Repo.atomic(fn ->
+        account = Accounts.in_write!(endpoint)
+        fields = Repo.ok!(parse(bytes, Account.full_name(account)))
+
         listing =
           (Repo.get_by(Listing, endpoint: endpoint) || %Listing{endpoint: endpoint})
           |> Ecto.Changeset.change(
@@ -75,7 +77,7 @@ defmodule AetherHub.Listings do
          expires_at when is_integer(expires_at) <- body["expiresAt"],
          true <- expires_at > now and expires_at <= now + @max_seconds,
          text when is_binary(text) <- body["listing"],
-         {:ok, bytes} <- Base.url_decode64(text, padding: false),
+         {:ok, bytes} <- Signed.decode64(text),
          true <- byte_size(bytes) <= @max_bytes,
          signature when is_binary(signature) <- body["signature"],
          true <-
@@ -143,7 +145,8 @@ defmodule AetherHub.Listings do
   """
   def card(text) do
     with {:ok, bytes} <- Base.url_decode64(text, padding: false),
-         {:ok, %{"description" => description, "skills" => skills}} <- Json.decode(bytes) do
+         {:ok, %{"description" => description, "skills" => skills}} <- Json.decode(bytes),
+         true <- is_binary(description) and is_list(skills) and Enum.all?(skills, &skill?/1) do
       {:ok,
        %{
          "description" => description,
@@ -178,7 +181,7 @@ defmodule AetherHub.Listings do
 
   @doc "The listing of `account`, as it sent it."
   def get(%Account{endpoint: endpoint}) do
-    case Repo.one(from l in live(), where: l.endpoint == ^endpoint) do
+    case ReadRepo.one(from l in live(), where: l.endpoint == ^endpoint) do
       nil -> {:error, :not_found}
       listing -> {:ok, json(listing)}
     end
@@ -251,7 +254,7 @@ defmodule AetherHub.Listings do
     match = Enum.map_join(words, " ", &(~s(") <> &1 <> ~s("*)))
 
     %{rows: rows} =
-      Repo.query!(
+      ReadRepo.query!(
         """
         SELECT l.endpoint, l.listing, l.signature, l.expires_at, a.name, a.number
         FROM listing_search
@@ -288,7 +291,7 @@ defmodule AetherHub.Listings do
   @doc "The listed service agent `name#number`, as seen by `asker`."
   def lookup(%Account{endpoint: asker}, name, number) do
     result =
-      Repo.one(
+      ReadRepo.one(
         from l in live(),
           join: a in Account,
           as: :account,

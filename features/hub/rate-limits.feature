@@ -39,7 +39,7 @@ Feature: Rate limits
 
   Scenario: A refused request does not mark the node as seen
     Given it is the start of a minute
-    And alice is a new node
+    And alice has a name
     And alice sent 120 requests in one minute
     And alice was last seen long ago
     When alice sends one more request

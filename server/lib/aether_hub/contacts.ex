@@ -6,7 +6,7 @@ defmodule AetherHub.Contacts do
 
   import Ecto.Query
 
-  alias AetherHub.{Account, Contact, Invite, Presence, Protocol, Repo}
+  alias AetherHub.{Account, Contact, Invite, Presence, Protocol, ReadRepo, Repo}
 
   @seen_step Protocol.limit(:last_seen_step_seconds)
   @origin_request Protocol.invite_origin(:request)
@@ -21,7 +21,7 @@ defmodule AetherHub.Contacts do
         order_by: [asc: a.name, asc: a.number],
         select: a
       )
-      |> Repo.all()
+      |> ReadRepo.all()
       |> Enum.map(fn %Account{endpoint: contact} = account ->
         %{
           "handle" => Account.full_name(account),
@@ -56,12 +56,13 @@ defmodule AetherHub.Contacts do
       where: c.owner_endpoint == ^asker and c.contact_endpoint in ^endpoints,
       select: c.contact_endpoint
     )
-    |> Repo.all()
+    |> ReadRepo.all()
     |> MapSet.new()
   end
 
-  def of(endpoint) do
-    Repo.all(from c in Contact, where: c.owner_endpoint == ^endpoint, select: c.contact_endpoint)
+  @doc "The nodes that see this endpoint as a contact, inside an account deletion."
+  def dependents(endpoint) do
+    Repo.all(from c in Contact, where: c.contact_endpoint == ^endpoint, select: c.owner_endpoint)
   end
 
   @doc """

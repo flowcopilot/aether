@@ -1145,9 +1145,13 @@ pub(super) async fn hub_url(
         }
     });
     let setting_error = match chosen {
-        Some((stored, hub)) => {
-            crate::hub_client::set_hub_url(&data_dir, &stored)
-                .map_err(internal_server_error)?;
+        Some((_, hub)) => {
+            let change = crate::admin::ChangeRequest::Hub { url: url.to_owned() }
+                .into_change()
+                .map_err(|_| bad_request("the hub URL is invalid"))?;
+            super::administration(cx)
+                .apply(&change, aether_store::AuditActor::Ui)
+                .map_err(|error| internal_server_error(std::io::Error::other(error)))?;
             page.set_hub(hub);
             String::new()
         }

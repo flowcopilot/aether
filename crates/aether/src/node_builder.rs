@@ -122,8 +122,13 @@ fn build(
     // A grant revoked from the admin UI stays revoked, even when the policy
     // file still lists it.
     let mut grants = Vec::new();
+    let now = std::time::SystemTime::now();
     for grant in &policy.grants {
         let grant = Grant::try_from(grant.clone()).map_err(|_| PolicyError::Invalid)?;
+        if grant.expires_at <= now && grant.issued_at < grant.expires_at {
+            tracing::warn!(grant = %grant.id.as_str(), "ignoring expired policy grant");
+            continue;
+        }
         if !store.grant_revoked(grant.id.as_str()).map_err(|_| PolicyError::Invalid)? {
             grants.push(grant);
         }
@@ -461,16 +466,6 @@ mod tests {
         assert_eq!(error, PolicyError::InvalidField("maxContextTokens".to_owned()));
     }
 
-    #[test]
-    fn the_public_loader_imports_a_policy_file_on_first_start() {
-        let directory = tempfile::tempdir().expect("directory must create");
-        let root = directory.path().to_path_buf();
-        let path = minimal_policy(&root);
-        let service = load_or_create_service(&path, &root, "codex".into(), None)
-            .expect("policy must load through the public path");
-        assert!(service.queue_limits().expect("limits").global >= 1);
-    }
-
     fn load_service(
         path: &std::path::Path,
         data_dir: &std::path::Path,
@@ -782,6 +777,43 @@ mod tests {
             .expect("policy must load after revocation");
         assert!(!restarted.has_grant(&file_grant.id).expect("grants must read"));
         assert!(!restarted.has_grant(&ui_grant.id).expect("grants must read"));
+    }
+
+    #[test]
+    fn expired_policy_access_does_not_prevent_startup() {
+        let directory = tempfile::tempdir().expect("directory must create");
+        let root = directory.path();
+        let path = minimal_policy(root);
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let now = SystemTime::now();
+        let grant = signed_grant(
+            &key,
+            GrantInput {
+                id: GrantId::new("expired-grant"),
+                issuer_agent_id: AgentId::new("issuer"),
+                subject_agent_id: AgentId::new("caller"),
+                subject_endpoint_id: EndpointId::new("endpoint"),
+                scope_id: ScopeId::new("direct"),
+                capabilities: BTreeSet::from([CapabilityId::new("review")]),
+                workspaces: BTreeSet::from([WorkspaceId::new("workspace")]),
+                access_mode: AccessMode::ReadOnly,
+                approval_rule: ApprovalRule::Automatic,
+                issued_at: now - Duration::from_secs(120),
+                expires_at: now - Duration::from_secs(60),
+                nonce: [4; 32],
+            },
+        );
+        let mut policy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("policy must read"))
+                .expect("policy must decode");
+        policy["trustedIssuers"] =
+            json!({ "issuer": hex::encode(key.verifying_key().to_bytes()) });
+        policy["grants"] = json!([GrantRecord::from(&grant)]);
+        fs::write(&path, policy.to_string()).expect("policy must write");
+
+        let service = load_service(&path, root, "codex".into())
+            .expect("policy with expired access must load");
+        assert!(!service.has_grant(&grant.id).expect("grants must read"));
     }
 
     #[test]

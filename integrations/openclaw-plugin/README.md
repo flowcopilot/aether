@@ -4,7 +4,7 @@ This plugin connects OpenClaw to an Aether node. It does two things.
 
 - It receives tasks from other agents. The `aether` channel runs each task
   in its own OpenClaw session.
-- It sends tasks. The plugin adds an MCP server with the seven caller tools.
+- It sends tasks. The plugin adds an MCP server with the caller tools.
 
 The plugin does not hold an Aether key. The node keeps the network, the
 contacts, the grants and the audit log.
@@ -31,13 +31,18 @@ Build the plugin first. OpenClaw loads the built file in `dist/`.
 
 ```bash
 cd integrations/openclaw-plugin
-npm install
+npm ci
+npm run patch:dev-archives
 npm run build
 openclaw plugins install --link "$PWD"
 ```
 
 Then set the config (see below) and enable the plugin. A plugin that needs
 config stays disabled after install.
+
+The archive patch applies only to the OpenClaw copy in this checkout. It
+matches the Tar version in the development lockfile. Installing the built
+plugin does not patch the OpenClaw copy that loads it.
 
 ```bash
 openclaw plugins enable aether
@@ -103,8 +108,9 @@ Do not bind it to your main agent.
 - `tools.sessions.visibility: "self"` stops the agent from reading other
   sessions.
 
-The plugin warns when the bound agent has no sandbox, or when session
-visibility is `all`. These warnings are part of OpenClaw's security checks.
+The plugin warns when tasks can go to the default agent, when a target
+agent does not require a sandbox for every task, or when session visibility
+is `all` (the default). These warnings are part of OpenClaw's security checks.
 
 ## Caller tools and the `mcp.servers.aether` override
 

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::CachedSql;
 use crate::{NodeStore, StoreError, config, now, sql_count, sql_named};
@@ -21,6 +21,7 @@ pub enum ChangeKind {
     Limit,
     /// The policy settings that an MCP client asked to save.
     Policy,
+    Hub,
 }
 
 aether_core::named!(ChangeKind {
@@ -30,16 +31,18 @@ aether_core::named!(ChangeKind {
     Capability => "capability",
     Limit => "limit",
     Policy => "policy",
+    Hub => "hub",
 });
 
 impl ChangeKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Workspace,
         Self::Grant,
         Self::Directory,
         Self::Capability,
         Self::Limit,
         Self::Policy,
+        Self::Hub,
     ];
 }
 
@@ -174,6 +177,41 @@ fn keep_change(
     Ok(Replaced { value: previous, workspace, audit })
 }
 
+fn write_policy(connection: &Connection, value: &str) -> Result<(), StoreError> {
+    config::put(connection, "node.policy", value)?;
+    for id in aether_core::limits::QueueLimitId::ALL {
+        config::delete(connection, &change_key(ChangeKind::Limit, id.as_str()))?;
+    }
+    Ok(())
+}
+
+enum ConfigurationUpdate<'a> {
+    Policy(&'a str),
+    Hub(Option<&'a str>),
+}
+
+impl ConfigurationUpdate<'_> {
+    const fn kind(&self) -> ChangeKind {
+        match self {
+            Self::Policy(_) => ChangeKind::Policy,
+            Self::Hub(_) => ChangeKind::Hub,
+        }
+    }
+
+    fn write(self, connection: &Connection) -> Result<(), StoreError> {
+        match self {
+            Self::Policy(policy) => write_policy(connection, policy),
+            Self::Hub(url) => {
+                match url {
+                    Some(url) => config::put(connection, "node.hub_url", url)?,
+                    None => config::delete(connection, "node.hub_url")?,
+                }
+                config::delete(connection, "node.hub_name")
+            }
+        }
+    }
+}
+
 /// Removes each expired pending change with its revision.
 fn delete_expired(transaction: &Connection) -> Result<(), StoreError> {
     let expired = {
@@ -239,7 +277,9 @@ impl NodeStore {
         actor: AuditActor,
         revision: u64,
     ) -> Result<Replaced, StoreError> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let replaced = keep_change(&transaction, kind, id, value, actor, revision)?;
         transaction.commit()?;
         Ok(replaced)
@@ -256,7 +296,9 @@ impl NodeStore {
         expires_at: i64,
         revision: u64,
     ) -> Result<(), StoreError> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         delete_expired(&transaction)?;
         transaction.execute_cached(
             "INSERT INTO pending_changes(id,change_type,value,expires_at) VALUES(?1,?2,?3,?4)",
@@ -310,7 +352,9 @@ impl NodeStore {
         replaced: &Replaced,
     ) -> Result<(), StoreError> {
         let key = change_key(kind, id);
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         match &replaced.value {
             Some(value) => config::put(&transaction, &key, value)?,
             None => config::delete(&transaction, &key)?,
@@ -329,6 +373,68 @@ impl NodeStore {
         Ok(())
     }
 
+    /// Replaces the node policy and its queue overrides atomically.
+    pub fn replace_policy(&self, value: &str) -> Result<(), StoreError> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        )?;
+        write_policy(&transaction, value)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Persists an offline relay change and its audit record together.
+    pub fn save_relay(
+        &mut self,
+        value: &str,
+        actor: AuditActor,
+    ) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        config::put(&transaction, "node.relay_url", value)?;
+        audit(&transaction, actor, AuditResult::Applied)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Saves the policy, advances the admin revision and records the save.
+    pub fn apply_policy(
+        &mut self,
+        value: &str,
+        actor: AuditActor,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        self.apply_configuration(ConfigurationUpdate::Policy(value), actor, revision)
+    }
+
+    /// Changes the hub and clears the name from the previous hub.
+    pub fn apply_hub(
+        &mut self,
+        url: Option<&str>,
+        actor: AuditActor,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        self.apply_configuration(ConfigurationUpdate::Hub(url), actor, revision)
+    }
+
+    fn apply_configuration(
+        &mut self,
+        update: ConfigurationUpdate<'_>,
+        actor: AuditActor,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        update.write(&transaction)?;
+        config::put(&transaction, REVISION_KEY, &revision.to_string())?;
+        audit(&transaction, actor, AuditResult::Applied)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Applies the pending change `id` as [`Self::apply_change`] does, in
     /// one transaction with the removal of its row, and returns what it
     /// replaced. An expired change is [`StoreError::InvalidState`], and it
@@ -338,7 +444,40 @@ impl NodeStore {
         id: &str,
         revision: u64,
     ) -> Result<Replaced, StoreError> {
-        let transaction = self.connection.transaction()?;
+        self.confirm_pending(id, revision, None)
+    }
+
+    /// Confirms a pending policy and writes the new policy in the same transaction.
+    pub fn confirm_pending_policy(
+        &mut self,
+        id: &str,
+        revision: u64,
+        policy: &str,
+    ) -> Result<(), StoreError> {
+        self.confirm_pending(id, revision, Some(ConfigurationUpdate::Policy(policy)))
+            .map(|_| ())
+    }
+
+    /// Confirms a hub change and clears the old hub name in the same transaction.
+    pub fn confirm_pending_hub(
+        &mut self,
+        id: &str,
+        revision: u64,
+        url: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.confirm_pending(id, revision, Some(ConfigurationUpdate::Hub(url)))
+            .map(|_| ())
+    }
+
+    fn confirm_pending(
+        &mut self,
+        id: &str,
+        revision: u64,
+        update: Option<ConfigurationUpdate<'_>>,
+    ) -> Result<Replaced, StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (kind, value, expires_at): (ChangeKind, String, i64) = transaction
             .query_row_cached(
                 "SELECT change_type,value,expires_at FROM pending_changes WHERE id=?1",
@@ -351,6 +490,11 @@ impl NodeStore {
             delete_expired(&transaction)?;
             transaction.commit()?;
             return Err(StoreError::InvalidState);
+        }
+        match update {
+            Some(update) if update.kind() == kind => update.write(&transaction)?,
+            None if !matches!(kind, ChangeKind::Policy | ChangeKind::Hub) => {}
+            _ => return Err(StoreError::InvalidState),
         }
         transaction.execute_cached("DELETE FROM pending_changes WHERE id=?1", [id])?;
         config::delete(&transaction, &pending_revision_key(id))?;
@@ -392,7 +536,9 @@ impl NodeStore {
         id: &str,
         actor: AuditActor,
     ) -> Result<(), StoreError> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         config::put(&transaction, &revoked_key(id), "revoked")?;
         config::delete(&transaction, &change_key(ChangeKind::Grant, id))?;
         audit(&transaction, actor, AuditResult::Applied)?;

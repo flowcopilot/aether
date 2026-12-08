@@ -110,7 +110,7 @@ test('cancelled claimed work blocks new execution and rejects late results until
   assert.deepEqual(f.lines, [{ type: 'failed', id: 'old' }]);
 });
 
-test('disconnect and process restart preserve the stop fence without replaying task text', async t => {
+test('disconnect and process restart preserve the stop fence before a retried task can run', async t => {
   const f = await fixture(t);
   await f.enqueue('lost');
   const task = await f.call('claim_task', { claim_id: randomUUID() });
@@ -119,11 +119,16 @@ test('disconnect and process restart preserve the stop fence without replaying t
   const writes = [];
   const recovered = new Mailbox({ marker: f.marker, send: value => { writes.push(value); return true; } });
   recovered.setConnected(true);
+  recovered.receive({ type: 'task', id: 'lost', instructions: '', text: 'New attempt' });
   assert.equal(recovered.claim(randomUUID()).status, 'blocked');
   assert.equal(recovered.progress(task.id, task.lease).status, 'stop_required');
   assert.equal(recovered.finish(task.id, task.lease, 'result', 'Late').status, 'stop_required');
   recovered.finish(task.id, task.lease, 'stopped');
-  assert.equal(recovered.claim(randomUUID()).status, 'empty');
+  const retry = recovered.claim(randomUUID());
+  assert.equal(retry.status, 'claimed');
+  assert.equal(retry.id, task.id);
+  assert.notEqual(retry.lease, task.lease);
+  assert.ok(retry.prompt.endsWith('New attempt'));
   assert.deepEqual(writes, []);
 });
 
@@ -179,6 +184,43 @@ test('HTTP rejects missing/wrong authority and browser origins; MCP exposes only
   const body = await response.json();
   assert.deepEqual(body.result.tools.map(tool => tool.name).sort(), ['bridge_status', 'claim_task', 'finish_task', 'report_progress']);
   assert.ok((await f.call('claim_task', { claim_id: 'invalid' })).error);
+});
+
+test('a client can disconnect during an HTTP tool call without stopping the bridge', async t => {
+  const started = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  let requests = 0;
+  const token = 'test-bridge-token';
+  const server = createBridgeServer({ token, executor: {
+    async status() {
+      if (++requests === 1) {
+        started.resolve();
+        await complete.promise;
+      }
+      return { connected: true };
+    },
+  } });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    complete.resolve();
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  const url = new URL(`http://127.0.0.1:${server.address().port}/mcp`);
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream' };
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'bridge_status', arguments: {} } });
+  const controller = new AbortController();
+  const first = fetch(url, { method: 'POST', headers, body, signal: controller.signal });
+  await started.promise;
+  controller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  complete.resolve();
+  const next = await fetch(url, { method: 'POST', headers, body });
+  const reply = await next.json();
+  assert.deepEqual(JSON.parse(reply.result.content[0].text), { connected: true });
 });
 
 test('a failed marker write leaves no marker, and an unreadable marker is reported plainly', t => {

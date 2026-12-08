@@ -118,6 +118,23 @@ pub struct ProofNode<T, P> {
     workspace: Workspace,
 }
 
+impl<T, P> Drop for ProofNode<T, P> {
+    fn drop(&mut self) {
+        // The scheduler holds its own wake sender and executor. Signal it
+        // explicitly so dropping a node releases those handles before restart.
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.scheduler_wake.try_send(());
+        if let Some(scheduler) = self
+            .scheduler_thread
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = scheduler.join();
+        }
+    }
+}
+
 impl<T, P> ProofNode<T, P>
 where
     T: TrustProvider + 'static,

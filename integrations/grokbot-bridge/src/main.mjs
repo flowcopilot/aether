@@ -95,8 +95,9 @@ async function main() {
     controller.abort();
     clearInterval(timer);
     if (transport === 'http') { server?.close(); server?.closeAllConnections(); }
-    else { void server?.close(); process.stdin.pause(); }
+    else { void server?.close().catch(() => {}); process.stdin.pause(); }
     proxy?.close();
+    runtime?.stopServing();
     if (child && child.exitCode === null && child.signalCode === null) {
       child.kill('SIGTERM');
       const kill = setTimeout(() => child.kill('SIGKILL'), 5000);
@@ -129,7 +130,6 @@ async function main() {
     child = spawn(process.env.AETHER_BIN || 'aether', ['node', 'serve', '--adapter', 'connected', '--data-dir', dataDir,
       '--policy', path.join(dataDir, 'policy.json')], { stdio: ['ignore', 2, 'pipe'] });
     child.stderr.on('data', chunk => { process.stderr.write(chunk); stderr.push(chunk); });
-    if (child.pid) runtime.recordNode(child.pid);
     let ended = false;
     const end = message => {
       if (ended) return;
@@ -144,6 +144,7 @@ async function main() {
       const reason = stderr.value;
       end(`Local Aether node exited (${status})${reason ? `: ${reason}` : ''}; closing the executor`);
     });
+    if (child.pid) runtime.recordNode(child.pid);
   };
 
   // Own the node, or forward to the bridge that does. When that bridge goes
@@ -165,7 +166,7 @@ async function main() {
     runtime = claim;
     executor = openMailbox();
     await runtime.serve(executor, count => { proxies = count; idle(); });
-    startNode();
+    if (!signal.aborted) startNode();
   };
   const attachOrStop = () => attach().catch(error => {
     if (signal.aborted) return;
@@ -187,7 +188,7 @@ async function main() {
   }
   if (process.env.GROKBOT_START_NODE === '1') {
     if (!signal.aborted) await attachOrStop();
-  } else {
+  } else if (!signal.aborted) {
     executor = openMailbox();
   }
   if (!signal.aborted) console.error(`Experimental Grok Bot executor ready (${transport}); remote stop is cooperative`);

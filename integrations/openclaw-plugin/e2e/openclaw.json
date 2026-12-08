@@ -26,9 +26,9 @@
     "ownership": "explicit",
     "defaults": { "model": { "primary": "mock/mock-model" }, "systemAgent": { "agentId": "main" } },
     "entries": {
-      "main": { "workspace": "/root/.openclaw/workspace" },
+      "main": { "workspace": "~/.openclaw/workspace" },
       "aether": {
-        "workspace": "/root/.openclaw/workspace-aether",
+        "workspace": "~/.openclaw/workspace-aether",
         "tools": { "profile": "minimal", "deny": ["aether__*", "group:plugins"] }
       }
     }

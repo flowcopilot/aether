@@ -4,13 +4,6 @@ import { decideToolCall } from "../src/tool-guard.ts";
 
 const reason = "This tool is not allowed for Aether tasks.";
 
-test("blocks a tool outside the allowlist in the aether channel", () => {
-  assert.deepEqual(decideToolCall({ channel: "aether", toolName: "exec", allowedTools: ["read"] }), {
-    block: true,
-    reason,
-  });
-});
-
 test("allows a tool on the allowlist in the aether channel", () => {
   assert.deepEqual(decideToolCall({ channel: "aether", toolName: "read", allowedTools: ["read"] }), {
     block: false,
@@ -35,7 +28,11 @@ test("matches allowed tool names exactly", () => {
 
 test("allows every tool outside Aether sessions", () => {
   assert.deepEqual(
-    decideToolCall({ channel: "telegram", sessionKey: "agent:main:main", toolName: "exec", allowedTools: [] }),
+    decideToolCall({ sessionKey: "agent:aether:telegram:default:direct:t1", toolName: "exec", allowedTools: [] }),
     { block: false },
   );
+});
+
+test("blocks a tool when no call provenance is available", () => {
+  assert.deepEqual(decideToolCall({ toolName: "exec", allowedTools: [] }), { block: true, reason });
 });

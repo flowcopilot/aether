@@ -4,7 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 
-// The largest HTTP request body, and the longest line on the bridge socket.
+// The largest HTTP request body and proxy request, not the proxy reply limit.
 export const MAX_REQUEST_BYTES = 256 * 1024;
 
 // Task text, credentials and internal filesystem paths never enter errors.
@@ -75,22 +75,28 @@ export function createBridgeServer({ mailbox, executor = localExecutor(mailbox),
   const publicHost = publicUrl ? new URL(publicUrl).host : undefined;
   return http.createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, async (req, res) => {
     const deny = (status, message) => {
+      if (res.destroyed || res.writableEnded) return;
       res.writeHead(status, { 'content-type': 'text/plain', 'cache-control': 'no-store' });
       res.end(message);
     };
-    const port = res.socket.localPort;
-    const hosts = [`127.0.0.1:${port}`, `localhost:${port}`, publicHost];
-    if (!hosts.filter(Boolean).includes(req.headers.host) || req.headers.origin) return deny(403, 'Forbidden');
-    if (!timingSafeEqual(expected, digest(req.headers.authorization ?? ''))) {
-      res.setHeader('WWW-Authenticate', 'Bearer');
-      return deny(401, 'Unauthorized');
-    }
-    if (req.url !== '/mcp') return deny(404, 'Not found');
-    if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return deny(405, 'Method not allowed'); }
-    if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json') return deny(415, 'Expected application/json');
     let server;
-    let transport;
+    let closing;
+    const closeSession = () => {
+      closing ??= Promise.resolve().then(() => server?.close()).catch(() => {});
+      return closing;
+    };
     try {
+      const port = req.socket?.localPort;
+      if (port === undefined || res.destroyed) return;
+      const hosts = [`127.0.0.1:${port}`, `localhost:${port}`, publicHost];
+      if (!req.headers.host || !hosts.includes(req.headers.host) || req.headers.origin) return deny(403, 'Forbidden');
+      if (!timingSafeEqual(expected, digest(req.headers.authorization ?? ''))) {
+        res.setHeader('WWW-Authenticate', 'Bearer');
+        return deny(401, 'Unauthorized');
+      }
+      if (req.url !== '/mcp') return deny(404, 'Not found');
+      if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); return deny(405, 'Method not allowed'); }
+      if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json') return deny(415, 'Expected application/json');
       let size = 0;
       const chunks = [];
       for await (const chunk of req) {
@@ -104,17 +110,22 @@ export function createBridgeServer({ mailbox, executor = localExecutor(mailbox),
       let body;
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch { return deny(400, 'Invalid JSON'); }
+      if (res.destroyed) return;
       server = createMcpServer(executor);
-      transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.setHeader('Cache-Control', 'no-store');
-      res.once('close', () => { void transport.close(); void server.close(); });
       await server.connect(transport);
+      if (res.destroyed) return;
+      res.once('close', closeSession);
       await transport.handleRequest(req, res, body);
     } catch {
-      if (!res.headersSent) deny(500, 'Bridge request failed');
-      else res.end();
-      await transport?.close();
-      await server?.close();
+      try {
+        if (!res.headersSent) deny(500, 'Bridge request failed');
+        else if (!res.writableEnded) res.destroy();
+      } catch { res.destroy(); }
+    } finally {
+      res.removeListener('close', closeSession);
+      await closeSession();
     }
   });
 }

@@ -16,14 +16,17 @@ import time
 import unittest
 from pathlib import Path
 
-from test_node import FakeNode
+from test_node import FakeNode, READY
 
 PLUGIN = Path(__file__).resolve().parent.parent
 
 try:
     from gateway.config import PlatformConfig
     from gateway.platform_registry import PlatformEntry, platform_registry
-    from gateway.platforms.event import ProcessingOutcome
+    try:
+        from gateway.platforms.event import ProcessingOutcome
+    except ImportError:
+        from gateway.platforms.base import ProcessingOutcome
 except ImportError:  # Hermes is not installed here.
     PlatformConfig = None
 
@@ -88,7 +91,7 @@ class AetherAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.adapter._message_handler = object()
         await self.adapter.connect()
         await asyncio.to_thread(self.node.accept)
-        self.assertEqual(await self._read(), {"type": "ready", "protocol": 1})
+        self.assertEqual(await self._read(), READY)
 
     async def asyncTearDown(self) -> None:
         await self.adapter.disconnect()
@@ -106,7 +109,6 @@ class AetherAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._read(), {"type": "progress", "id": "task-1"})
         self.assertEqual(await self._read(), {"type": "result", "id": "task-1", "text": "the answer"})
         (event,) = self.events
-        self.assertEqual(event.source.chat_id, "task-1")
         self.assertEqual(event.message_id, "task-1")
         self.assertTrue(event.text.startswith("[Aether task"))
         self.assertIn("Do the task.", event.text)
@@ -118,9 +120,10 @@ class AetherAdapterTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_quick_disconnect_and_connect_leaves_one_node_connection(self) -> None:
         await self.adapter.disconnect()
+        self.node.close()
         await self.adapter.connect()
         await asyncio.to_thread(self.node.accept)
-        self.assertEqual(await self._read(), {"type": "ready", "protocol": 1})
+        self.assertEqual(await self._read(), READY)
         # The first link thread must stop, not reconnect after its retry delay.
         deadline = time.monotonic() + 3
         while sum(thread.name == "aether-node" for thread in threading.enumerate()) > 1:

@@ -1,12 +1,9 @@
 # Alice: Hermes Agent, the aether Hermes plugin and the aether binary of this
 # checkout in one image. Build context: integrations/hermes-plugin. The
 # compose file adds the `aether` image and the `demo` folder as contexts.
-FROM nousresearch/hermes-agent:latest
+FROM nousresearch/hermes-agent@sha256:0baca7f8fc79c3cac0b06d3537e8d2e98b5ee1283f2d7d73a763d42cabfa579b
 
 USER root
-RUN apt-get -o Acquire::Retries=3 update \
- && apt-get -o Acquire::Retries=3 install -y --no-install-recommends socat \
- && rm -rf /var/lib/apt/lists/*
 COPY --from=aether /usr/local/bin/aether /usr/local/bin/aether
 COPY --exclude=tests --exclude=__pycache__ . /opt/aether-plugin/
 COPY --from=demo alice/run.sh node.sh /opt/demo/

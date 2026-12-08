@@ -13,11 +13,16 @@ interface ToolCallInput {
 type ToolDecision = { block: false } | { block: true; reason: string };
 
 export function decideToolCall(input: ToolCallInput): ToolDecision {
-  // The session key holds the channel name between colons, so either test
-  // finds an Aether session.
-  const inAether = input.channel === CHANNEL_ID || (input.sessionKey ?? "").includes(`:${CHANNEL_ID}:`);
+  // The agent ID is not a channel. Our route is
+  // agent:<agent>:aether:<account>:direct:<task>.
+  const [scope, agent, channel, account, kind, task] = input.sessionKey?.split(":") ?? [];
+  const aetherRoute = scope === "agent" && Boolean(agent) && channel === CHANNEL_ID &&
+    Boolean(account) && kind === "direct" && Boolean(task);
+  const inAether = input.channel === CHANNEL_ID || aetherRoute;
+  const knownSource = Boolean(input.channel?.trim()) ||
+    (scope === "agent" && Boolean(agent) && Boolean(channel));
   // Names match exactly. A glob would let a new tool slip past the list.
-  if (!inAether || input.allowedTools.includes(input.toolName)) {
+  if (knownSource && (!inAether || input.allowedTools.includes(input.toolName))) {
     return { block: false };
   }
   return { block: true, reason: "This tool is not allowed for Aether tasks." };

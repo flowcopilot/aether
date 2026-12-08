@@ -6,8 +6,9 @@ use topcoat::{
 };
 
 use super::{
-    administration, ensure_admin_session,
+    administration,
     layout::{Tab, node_header},
+    require_admin_session,
 };
 use crate::{
     admin::AdminStoreAccess,
@@ -22,7 +23,7 @@ pub(super) async fn audit() -> TopcoatResult<impl View> {
 
 #[component]
 pub(super) async fn audit_screen(cx: &Cx) -> TopcoatResult<impl View> {
-    ensure_admin_session(cx).await?;
+    require_admin_session(cx).await?;
     let (store_access, entries) = {
         let administration = administration(cx);
         (administration.store_access(), administration.audit_entries())

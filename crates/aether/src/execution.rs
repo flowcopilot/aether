@@ -229,9 +229,15 @@ impl<P: Agent> Executor<P> {
     }
 
     pub fn set_workspace(&mut self, workspace: &Path) -> Result<(), ExecutionError> {
-        let subpath = workspace.starts_with(&self.allowed_root);
-        let canonical = workspace.canonicalize().map_err(|_| ExecutionError::Path)?;
         let root = self.workspace_root()?;
+        let canonical = workspace.canonicalize().map_err(|_| ExecutionError::Path)?;
+        // An alias of the root (for example /tmp on macOS) is still inside
+        // the root if any proper ancestor resolves to it.
+        let subpath = workspace.starts_with(&self.allowed_root)
+            || workspace.starts_with(&root)
+            || workspace.ancestors().skip(1).any(|ancestor| {
+                ancestor.canonicalize().is_ok_and(|path| path.starts_with(&root))
+            });
         if subpath && !canonical.starts_with(&root) {
             return Err(ExecutionError::Path);
         }
@@ -270,12 +276,17 @@ impl<P: Agent + Clone> Executor<P> {
     }
 }
 
-/// `result`, unless it is longer than `max_context_tokens`.
+/// `result`, unless it exceeds the policy token limit or the wire size
+/// reserved for encoded result text.
 fn bounded_output(
     result: String,
     max_context_tokens: u32,
 ) -> Result<String, ExecutionError> {
-    if token_count(&result) > max_context_tokens {
+    if token_count(&result) > max_context_tokens
+        || serde_json::to_string(&result).map_or(true, |encoded| {
+            encoded.len() > crate::transport::MAX_FRAME_BYTES.saturating_sub(8192)
+        })
+    {
         return Err(ExecutionError::Limits);
     }
     Ok(result)
@@ -411,6 +422,30 @@ mod tests {
         assert_eq!(
             recorded.lock().expect("record must lock").clone(),
             Some(moved.canonicalize().expect("workspace must canonicalize"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_alias_cannot_select_an_outside_subdirectory() {
+        let directory = tempfile::tempdir().expect("directory must create");
+        let root = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        let alias = directory.path().join("alias");
+        std::fs::create_dir(&root).expect("workspace must create");
+        std::fs::create_dir(&outside).expect("outside directory must create");
+        std::os::unix::fs::symlink(&root, &alias).expect("workspace alias");
+        std::os::unix::fs::symlink(&outside, root.join("sub"))
+            .expect("subdirectory alias");
+        let limits = Limits { workspace: root, max_context_tokens: 10, max_seconds: 1 };
+        let mut executor = Executor::new(OversizedOutput, limits);
+        assert_eq!(
+            executor.set_workspace(&alias.join("sub")),
+            Err(ExecutionError::Path)
+        );
+        assert!(
+            executor.set_workspace(&outside).is_ok(),
+            "an explicit owner choice is allowed"
         );
     }
 

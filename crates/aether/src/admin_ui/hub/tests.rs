@@ -323,9 +323,11 @@ async fn a_host_without_a_name_chooses_personal_or_service() {
     let home = get(page.clone(), "/").await;
     assert!(home.body.contains("Personal agent: it stands for you."));
     assert!(home.body.contains("Service agent: it offers a service"));
-    let cookie = session(&page).await;
+    let cookie = super::super::test_support::session_cookie_pair(
+        home.set_cookie.as_deref().expect("home must set a cookie"),
+    );
     let claimed =
-        post(page.clone(), "/hub/name", Some(&cookie), "name=law&kind=service").await;
+        post(page.clone(), "/hub/name", Some(cookie), "name=law&kind=service").await;
     assert!(claimed.body.contains("This is a service agent."), "{}", claimed.body);
     assert!(!claimed.body.contains("Their name on Aether"));
     assert_eq!(
@@ -351,8 +353,10 @@ async fn a_caller_only_page_offers_only_a_personal_agent() {
     let home = get(page.clone(), "/").await;
     assert!(home.body.contains("Choose your name on Aether"));
     assert!(!home.body.contains("Service agent"));
-    let cookie = session(&page).await;
-    post(page.clone(), "/hub/name", Some(&cookie), "name=ana&kind=service").await;
+    let cookie = super::super::test_support::session_cookie_pair(
+        home.set_cookie.as_deref().expect("home must set a cookie"),
+    );
+    post(page.clone(), "/hub/name", Some(cookie), "name=ana&kind=service").await;
     let endpoint = crate::direct::endpoint_id(directory.path()).expect("endpoint");
     assert_eq!(
         hub.state().kinds.get(&endpoint).copied(),

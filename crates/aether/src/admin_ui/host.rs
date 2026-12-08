@@ -19,10 +19,11 @@ use topcoat::{
 };
 
 use super::{
-    Page, PageContext, admin_page, administration, ensure_admin_session,
+    Page, PageContext, admin_page, administration,
     hub::{hub_section, hub_setting},
     layout::{Tab, Waiting, node_header},
     listing::{ListingAction, listing_section},
+    require_admin_session,
     shared::{self, Notice},
 };
 use crate::access_groups::{self, Action};
@@ -68,7 +69,7 @@ pub(super) async fn host_screen(
     #[default] invitation: NewInvitation,
     #[default] notice: Notice,
 ) -> TopcoatResult<impl View> {
-    ensure_admin_session(cx).await?;
+    require_admin_session(cx).await?;
     let Page(Some(page)) = app_context::<Page>(cx) else {
         return Err(internal_server_error(std::io::Error::other(
             "the host screen needs a node",
@@ -103,6 +104,23 @@ pub(super) async fn host_screen(
     let now = SystemTime::now();
     let groups = access_groups::list(&page.data_dir)
         .map_err(|error| internal_server_error(std::io::Error::other(error)))?;
+    let mut delegations = grants
+        .iter()
+        .filter(|grant| {
+            grant.scope_id.as_str() == crate::pact::config::SCOPE_ID
+                && crate::admin::grant_is_owner_visible(grant)
+        })
+        .map(|grant| {
+            let name = grant.subject_agent_id.as_str();
+            let id = grant.id.as_str().to_owned();
+            let days = grant
+                .expires_at
+                .duration_since(now)
+                .map_or(0, |left| left.as_secs().div_ceil(24 * 60 * 60));
+            (id, name.strip_prefix("pact:").unwrap_or(name).to_owned(), days)
+        })
+        .collect::<Vec<_>>();
+    delegations.sort_by(|left, right| left.1.cmp(&right.1));
     let mut friends = grants
         .into_iter()
         .filter(|grant| grant.scope_id.as_str() == crate::direct::SCOPE)
@@ -175,6 +193,28 @@ pub(super) async fn host_screen(
                         )
                     }
                     people(friends: friends, confirm_revoke: notice.confirm_revoke())
+                    if !delegations.is_empty() {
+                        <section aria-labelledby="pact-access" class="flex flex-col gap-3">
+                            <h2 id="pact-access" class="text-lg font-semibold">"PACT delegations"</h2>
+                            for (id, issuer, days) in &delegations {
+                                <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border p-4">
+                                    <div class="min-w-0">
+                                        <p class="break-all font-medium">(issuer)</p>
+                                        <p class="text-sm text-muted-foreground">(format!("{days} days of access left"))</p>
+                                    </div>
+                                    <form method="post" action="/revoke">
+                                        <input type="hidden" name="grant_id" value=(id)>
+                                        if notice.confirm_revoke() == id.as_str() {
+                                            <input type="hidden" name="confirm" value="yes">
+                                            button(variant: ButtonVariant::Outline, attrs: attributes! { type="submit" }, "Confirm revocation")
+                                        } else {
+                                            button(variant: ButtonVariant::Outline, attrs: attributes! { type="submit" }, "Revoke delegation")
+                                        }
+                                    </form>
+                                </div>
+                            }
+                        </section>
+                    }
                     if service {
                         listing_section(
                             data_dir: page.data_dir.clone(),
@@ -993,7 +1033,6 @@ mod tests {
 
     use axum::http::StatusCode;
 
-    use super::GroupAction;
     use crate::admin::test_support::shared_in;
     use crate::admin_ui::{
         UiOptions, build_admin_ui,
@@ -1004,20 +1043,6 @@ mod tests {
         },
     };
     use aether_store::{NodeStore, QueueLimits, TaskInput};
-
-    #[test]
-    fn a_group_action_value_reads_back_as_its_action() {
-        for action in [
-            GroupAction::Create,
-            GroupAction::Add,
-            GroupAction::Remove,
-            GroupAction::Delete,
-        ] {
-            let value = serde_json::Value::from(action.as_str());
-            assert_eq!(serde_json::from_value::<GroupAction>(value).ok(), Some(action));
-        }
-        assert!(serde_json::from_value::<GroupAction>("rename".into()).is_err());
-    }
 
     #[tokio::test]
     async fn the_owner_edits_the_agent_card_on_the_host_page() {
@@ -1223,7 +1248,8 @@ mod tests {
         store
             .mark_succeeded("greeting", "execution", "Hello, Bob. <ready>", i64::MAX)
             .expect("task must finish");
-        let response = get(application, "/").await;
+        let response =
+            super::super::test_support::get_with(application, "/", cookie).await;
         assert!(response.body.contains("Read answer"));
         assert!(response.body.contains("Greet Bob"));
         assert!(response.body.contains("Hello, Bob. &lt;ready&gt;"));

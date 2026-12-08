@@ -40,7 +40,19 @@ export class NodeSocket {
     if (socket === undefined || socket.destroyed) {
       return false;
     }
-    socket.write(encode(message));
+    const line = encode(message);
+    if (Buffer.byteLength(line) > MAX_LINE) {
+      if (message.type !== "result") {
+        return false;
+      }
+      const failure = encode({ type: "failed", id: message.id });
+      if (Buffer.byteLength(failure) > MAX_LINE) {
+        return false;
+      }
+      socket.write(failure);
+      return false;
+    }
+    socket.write(line);
     return true;
   }
 
@@ -50,6 +62,9 @@ export class NodeSocket {
       let buffer = Buffer.alloc(0);
       const stop = () => socket.destroy();
       signal.addEventListener("abort", stop, { once: true });
+      if (signal.aborted) {
+        stop();
+      }
 
       socket.on("connect", () => {
         socket.write(encode({ type: "ready", protocol: PROTOCOL, max_tasks: MAX_TASKS }));

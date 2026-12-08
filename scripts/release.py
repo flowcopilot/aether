@@ -118,11 +118,24 @@ def finalize(output, release):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("package", "finalize", "version"))
+    parser.add_argument("command", choices=("package", "finalize", "version", "set-version"))
+    parser.add_argument("--version")
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT / "target/dist")
     args = parser.parse_args()
+    if args.command == "set-version":
+        new = args.version or ""
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", new):
+            parser.error("Release version must have the form MAJOR.MINOR.PATCH")
+        manifest = ROOT / "Cargo.toml"
+        updated, count = re.subn(
+            r'^version = "[^"]+"$', f'version = "{new}"', manifest.read_text(), flags=re.M
+        )
+        if count != 1:
+            parser.error("Expected one workspace version in Cargo.toml")
+        manifest.write_text(updated)
+        return
     release = version()
     if not re.fullmatch(r"\d+\.\d+\.\d+", release):
         parser.error("Release version must have the form MAJOR.MINOR.PATCH")

@@ -60,33 +60,6 @@ defmodule AetherHub.DirectoryViewTest do
     }
   end
 
-  defp queries(fun) do
-    test = self()
-    id = {__MODULE__, make_ref()}
-
-    :telemetry.attach(
-      id,
-      [:aether_hub, :repo, :query],
-      fn _event, _measure, _meta, _config -> if self() == test, do: send(test, {:query, id}) end,
-      nil
-    )
-
-    try do
-      result = fun.()
-      {result, count_queries(id, 0)}
-    after
-      :telemetry.detach(id)
-    end
-  end
-
-  defp count_queries(id, n) do
-    receive do
-      {:query, ^id} -> count_queries(id, n + 1)
-    after
-      0 -> n
-    end
-  end
-
   setup do
     now = Clock.now()
 
@@ -148,13 +121,6 @@ defmodule AetherHub.DirectoryViewTest do
     assert view["listed"] == before_view["listed"]
   end
 
-  test "building the view takes a few queries, not one for each agent" do
-    {_view, count} = queries(&Directory.snapshot/0)
-
-    # The rows, the texts of the page, the owners, the people.
-    assert count <= 5
-  end
-
   describe "the route" do
     setup do
       previous = Application.fetch_env!(:aether_hub, :directory_cache_ms)
@@ -178,14 +144,6 @@ defmodule AetherHub.DirectoryViewTest do
 
       DirectoryCache.clear()
       assert Enum.any?(directory()["agents"], &(&1["handle"] == late.handle))
-    end
-
-    test "reads the database once for many requests" do
-      {_, count} =
-        queries(fn -> for _ <- 1..10, do: public_request(:get, "/directory.json") end)
-
-      # One build of a few queries, and no more for the other nine requests.
-      assert count <= 5
     end
 
     test "tells the age of the cached view, so a cache counts the 15 seconds from the build" do

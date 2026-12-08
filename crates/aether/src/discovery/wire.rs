@@ -25,8 +25,10 @@ pub const MANAGED_EVENTS: &str = "events";
 pub const MANAGED_MEMBER_ROLE: &str = "member";
 
 /// The most events one page of changes holds. A client reads pages until
-/// one is empty.
+/// one is empty or the current sync reaches its work limit.
 pub const EVENT_PAGE: usize = 128;
+
+pub(crate) const SYNC_PAGES: usize = 32;
 
 /// The path of `segments`, as a server route.
 #[must_use]
@@ -47,6 +49,60 @@ pub struct WireRecord {
     pub signing_key: [u8; 32],
     #[serde(with = "hex::serde")]
     pub signature: Vec<u8>,
+}
+
+/// A short-lived authorization to remove one exact published record.
+#[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WireRevocation {
+    pub agent_id: String,
+    expires_at: u64,
+    #[serde(with = "hex::serde")]
+    signature: Vec<u8>,
+}
+
+impl WireRevocation {
+    const TTL: u64 = 60;
+
+    pub fn sign(record: &WireRecord, key: &SigningKey) -> Result<Self, DiscoveryError> {
+        if record.signing_key != key.verifying_key().to_bytes() {
+            return Err(DiscoveryError::Forged);
+        }
+        let expires_at = Self::now()?.saturating_add(Self::TTL);
+        Ok(Self {
+            agent_id: record.agent_id.clone(),
+            expires_at,
+            signature: crate::signed::sign(key, &Self::message(record, expires_at)),
+        })
+    }
+
+    pub(crate) fn verify(&self, record: &WireRecord) -> Result<(), DiscoveryError> {
+        let now = Self::now()?;
+        if self.expires_at <= now || self.expires_at > now.saturating_add(Self::TTL) {
+            return Err(DiscoveryError::Expired);
+        }
+        if self.agent_id != record.agent_id {
+            return Err(DiscoveryError::Malformed);
+        }
+        crate::signed::verify(
+            &record.signing_key,
+            &Self::message(record, self.expires_at),
+            &self.signature,
+        )
+        .map_err(|_| DiscoveryError::Forged)
+    }
+
+    fn now() -> Result<u64, DiscoveryError> {
+        unix_seconds(SystemTime::now()).ok_or(DiscoveryError::Malformed)
+    }
+
+    fn message(record: &WireRecord, expires_at: u64) -> Vec<u8> {
+        crate::signed::SignedBytes::new(b"aether/directory-revocation/v1")
+            .string(&record.agent_id)
+            .bytes(&record.signature)
+            .raw(&expires_at.to_be_bytes())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq)]

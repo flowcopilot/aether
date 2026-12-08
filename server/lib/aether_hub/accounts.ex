@@ -6,13 +6,14 @@ defmodule AetherHub.Accounts do
   """
 
   alias AetherHub.{Account, AccountCache, Blocks, Clock, Contacts, Invites, Listings, Names}
-  alias AetherHub.{OwnerLinks, Protocol, Repo, Versions}
+  alias AetherHub.{OwnerLinks, Protocol, RateLimit, Repo, Versions}
 
   @kinds Protocol.kinds()
   @service Protocol.kind(:service)
   @account_keys ["name", "kind", "searchable"]
 
-  def get(endpoint), do: Repo.get(Account, endpoint)
+  @doc "Reads the current account inside a writer transaction, or rolls it back."
+  def in_write!(endpoint), do: Repo.get(Account, endpoint) || Repo.rollback(:no_account)
 
   @doc """
   The account that a signed request acts as, from `AetherHub.AccountCache`.
@@ -32,43 +33,34 @@ defmodule AetherHub.Accounts do
   end
 
   @doc """
-  The rate-limit bucket and key that a `PUT /v1/account` with `body` counts
-  against: a first claim counts for the client address, a rename for the
-  endpoint, and another change for nothing.
+  Claims an account for `endpoint`, or changes its name or search setting.
+  The current name and its write quota are checked in the same transaction
+  as the change.
   """
-  def quota(nil, _body, client_ip), do: {:new_account_ip, client_ip}
-
-  def quota(%Account{} = account, %{"name" => name}, _client_ip) when name != account.name,
-    do: {:rename, account.endpoint}
-
-  def quota(%Account{}, _body, _client_ip), do: nil
-
-  @doc """
-  Claims an account for `endpoint` (`account` is `nil`), or changes the
-  name or the search setting of `account`. A rename keeps the current
-  number when it is free for the new name.
-  """
-  def put(endpoint, account, body) do
-    result = write(endpoint, account, body)
-    AccountCache.invalidate(endpoint)
-    result
-  end
-
-  defp write(endpoint, account, %{} = body) do
+  def put(endpoint, %{} = body, client_ip) do
     with :ok <- valid_body(body) do
-      # The values after the change: the body over the current ones.
-      wanted = Map.merge(current(account), body)
+      result =
+        Versions.commit(fn ->
+          account = Repo.get(Account, endpoint)
+          wanted = Map.merge(current(account), body)
 
-      cond do
-        # A service agent is never in the people search.
-        wanted["kind"] == @service and wanted["searchable"] -> {:error, :invalid}
-        account == nil -> claim(endpoint, wanted)
-        true -> change(account, wanted)
-      end
+          if wanted["kind"] == @service and wanted["searchable"], do: Repo.rollback(:invalid)
+
+          result =
+            if account == nil,
+              do: claim(endpoint, wanted, client_ip),
+              else: change(account, wanted)
+
+          AccountCache.invalidate(endpoint)
+          result
+        end)
+
+      AccountCache.invalidate(endpoint)
+      result
     end
   end
 
-  defp write(_endpoint, _account, _body), do: {:error, :invalid}
+  def put(_endpoint, _body, _client_ip), do: {:error, :invalid}
 
   defp valid_body(body) do
     valid =
@@ -85,67 +77,57 @@ defmodule AetherHub.Accounts do
   defp current(%Account{} = account),
     do: %{"name" => account.name, "kind" => account.kind, "searchable" => account.searchable}
 
-  defp claim(endpoint, %{"kind" => kind, "searchable" => searchable} = wanted) do
-    cond do
-      not Map.has_key?(wanted, "name") ->
-        {:error, :invalid}
-
-      # The type of an agent does not change, also after a deletion.
-      Names.released_with_other_kind?(endpoint, kind) ->
-        {:error, :invalid}
-
-      true ->
-        Repo.atomic(fn ->
-          name = wanted["name"]
-
-          account =
-            Repo.insert!(%Account{
-              endpoint: endpoint,
-              name: name,
-              number: number!(name, endpoint, Names.released_numbers(name, endpoint)),
-              kind: kind,
-              searchable: searchable,
-              created_at: Clock.now(),
-              version: 1
-            })
-
-          AccountCache.invalidate(endpoint)
-          json(account)
-        end)
+  defp claim(endpoint, %{"name" => name, "kind" => kind, "searchable" => searchable}, client_ip) do
+    case Names.last_released(endpoint) do
+      %{kind: previous} when kind != previous -> Repo.rollback(:invalid)
+      %{name: previous} when name != previous -> RateLimit.count_write!(:rename, endpoint)
+      _ -> :ok
     end
+
+    RateLimit.count_write!(:new_account_ip, client_ip)
+
+    account =
+      Repo.insert!(%Account{
+        endpoint: endpoint,
+        name: name,
+        number: number!(name, endpoint, Names.released_numbers(name, endpoint)),
+        kind: kind,
+        searchable: searchable,
+        created_at: Clock.now(),
+        version: 1
+      })
+
+    {json(account), []}
   end
+
+  defp claim(_endpoint, _wanted, _client_ip), do: Repo.rollback(:invalid)
 
   defp change(%Account{} = account, %{"name" => name, "kind" => kind, "searchable" => searchable}) do
     cond do
       kind != account.kind ->
-        {:error, :invalid}
+        Repo.rollback(:invalid)
 
       name != account.name ->
         rename(account, name, searchable)
 
       true ->
-        Repo.atomic(fn ->
-          changed = account |> Ecto.Changeset.change(searchable: searchable) |> Repo.update!()
-          AccountCache.invalidate(account.endpoint)
-          json(changed)
-        end)
+        changed = account |> Ecto.Changeset.change(searchable: searchable) |> Repo.update!()
+        {json(changed), []}
     end
   end
 
   defp rename(%Account{endpoint: endpoint} = account, name, searchable) do
-    Versions.commit(fn ->
-      number = number!(name, endpoint, [account.number | Names.released_numbers(name, endpoint)])
-      Names.release(account.name, account.number, endpoint, account.kind)
-      end_named_rows(endpoint)
+    RateLimit.count_write!(:rename, endpoint)
+    number = number!(name, endpoint, [account.number | Names.released_numbers(name, endpoint)])
+    Names.release(account.name, account.number, endpoint, account.kind)
+    end_named_rows(endpoint)
 
-      renamed =
-        account
-        |> Ecto.Changeset.change(name: name, number: number, searchable: searchable)
-        |> Repo.update!()
+    renamed =
+      account
+      |> Ecto.Changeset.change(name: name, number: number, searchable: searchable)
+      |> Repo.update!()
 
-      AccountCache.invalidate(endpoint)
-      {json(renamed), [endpoint | Invites.counterparts(endpoint)]}
-    end)
+    {json(renamed), [endpoint | Invites.counterparts(endpoint)]}
   end
 
   defp number!(name, endpoint, preferred) do
@@ -165,10 +147,11 @@ defmodule AetherHub.Accounts do
   Deletes `account`, its invites, its contacts and the rows that name it.
   Its tag stays with the key, with its type; blocks stay too.
   """
-  def delete(%Account{endpoint: endpoint} = account) do
+  def delete(%Account{endpoint: endpoint}) do
     result =
       Versions.commit(fn ->
-        touched = Enum.uniq(Invites.counterparts(endpoint) ++ Contacts.of(endpoint))
+        account = in_write!(endpoint)
+        touched = [endpoint | Invites.counterparts(endpoint) ++ Contacts.dependents(endpoint)]
         Names.release(account.name, account.number, endpoint, account.kind)
         Invites.delete_for(endpoint)
         Contacts.delete_for(endpoint)
@@ -192,13 +175,7 @@ defmodule AetherHub.Accounts do
   def block(%Account{endpoint: endpoint}, blocked) do
     with :ok <- Protocol.validate_endpoint(blocked),
          false <- blocked == endpoint do
-      Versions.commit(fn ->
-        with {:error, reason} <- Blocks.put(endpoint, blocked), do: Repo.rollback(reason)
-        Invites.delete_between(endpoint, blocked)
-        Contacts.delete_between(endpoint, blocked)
-        OwnerLinks.delete_between(endpoint, blocked)
-        {:ok, [endpoint, blocked]}
-      end)
+      Versions.commit(fn -> block_in_write(endpoint, blocked) end)
     else
       # A bad endpoint, or the node itself.
       _ -> {:error, :invalid}
@@ -206,14 +183,42 @@ defmodule AetherHub.Accounts do
   end
 
   @doc "Blocks the other side of the open row `id`."
-  def block_through(%Account{} = account, id) do
-    with {:ok, other} <- Invites.block_target(account, id), do: block(account, other)
+  def block_through(%Account{endpoint: endpoint}, id) do
+    Versions.commit(fn ->
+      other = Repo.ok!(Invites.block_target(endpoint, id))
+      block_in_write(endpoint, other)
+    end)
+  end
+
+  defp block_in_write(endpoint, blocked) do
+    in_write!(endpoint)
+
+    case Repo.ok!(Blocks.put(endpoint, blocked)) do
+      :existing ->
+        {:ok, []}
+
+      :added ->
+        touched = Invites.delete_between(endpoint, blocked)
+        contacts = Contacts.delete_between(endpoint, blocked)
+        OwnerLinks.delete_between(endpoint, blocked)
+        {:ok, if(contacts == 0, do: [endpoint | touched], else: [endpoint, blocked | touched])}
+    end
   end
 
   def unblock(%Account{endpoint: endpoint}, blocked) do
-    with :ok <- Protocol.validate_endpoint(blocked),
-         :ok <- Blocks.delete(endpoint, blocked),
-         do: :ok
+    with :ok <- Protocol.validate_endpoint(blocked) do
+      case Repo.atomic(fn ->
+             in_write!(endpoint)
+
+             case Blocks.delete(endpoint, blocked) do
+               :ok -> :ok
+               {:error, reason} -> Repo.rollback(reason)
+             end
+           end) do
+        {:ok, :ok} -> :ok
+        error -> error
+      end
+    end
   end
 
   def blocks(%Account{endpoint: endpoint}), do: {:ok, %{"blocks" => Blocks.list(endpoint)}}

@@ -11,7 +11,7 @@ use serde_json::json;
 use crate::access_groups::{self, Action};
 use crate::admin::ChangeRequest;
 use crate::admin_socket::{Request, Response};
-use crate::hub_client::{AgentKind, HUB_OFF, valid_name_part};
+use crate::hub_client::{AgentKind, valid_name_part};
 
 use super::super::McpServer;
 use super::super::output::{
@@ -357,10 +357,12 @@ impl McpServer {
             Ok(Response::Error { code }) => refused("the relay", &code),
             // No node runs: it uses the saved choice on its next start.
             Err(error) if no_node(&error) => {
-                match crate::settings::store_setting::<crate::transport::relay::Relay>(
-                    data_dir,
-                    &relay.map(str::to_owned),
-                ) {
+                match NodeStore::in_dir(data_dir).and_then(|mut store| {
+                    store.save_relay(
+                        relay.unwrap_or(crate::transport::relay::RELAY_OFF),
+                        aether_store::AuditActor::Mcp,
+                    )
+                }) {
                     Ok(()) => tool_success_value(&SettingStatusOutput {
                         status: "saved".to_owned(),
                         restart_required: Some(true),
@@ -538,10 +540,10 @@ impl McpServer {
             idempotent_hint = true,
             open_world_hint = false,
         ),
-        description = "List people who can send tasks to this running node and their grant IDs."
+        description = "List direct access and PACT delegations for this running node and their grant IDs."
     )]
     async fn access_list(&self) -> CallToolResult {
-        match self.ask(&Request::DirectGrants) {
+        match self.ask(&Request::OwnerGrants) {
             Ok(Response::DirectGrants { grants }) => {
                 tool_success_value(&AccessListOutput { grants })
             }
@@ -559,7 +561,7 @@ impl McpServer {
             idempotent_hint = false,
             open_world_hint = false,
         ),
-        description = "Revoke one person's direct access by grant ID. The running node stops accepting new tasks from that grant at once."
+        description = "Revoke direct access or a PACT delegation by grant ID. The running node stops accepting new tasks from that grant at once."
     )]
     async fn access_revoke(
         &self,
@@ -719,10 +721,6 @@ impl McpServer {
         &self,
         Parameters(arguments): Parameters<AuditArguments>,
     ) -> CallToolResult {
-        let entries = match self.audit_entries() {
-            Ok(entries) => entries,
-            Err(message) => return tool_error(message),
-        };
         let cursor = arguments.cursor.unwrap_or(0);
         let limit = arguments.limit.unwrap_or(50);
         if !(1..=50).contains(&limit) {
@@ -736,14 +734,17 @@ impl McpServer {
         }) {
             return tool_error("aether.audit.list fields must be unique");
         }
+        let entries = match self.audit_entries(cursor, limit.saturating_add(1)) {
+            Ok(entries) => entries,
+            Err(message) => return tool_error(message),
+        };
+        let has_more = entries.len() > limit;
         let items = entries
             .into_iter()
-            .skip(cursor)
             .take(limit)
             .map(|entry| audit_item(&arguments.fields, &entry))
             .collect::<Vec<_>>();
-        let next_cursor =
-            (items.len() == limit).then_some(cursor.saturating_add(items.len()));
+        let next_cursor = has_more.then_some(cursor.saturating_add(items.len()));
         tool_success_value(&AuditListOutput { items, next_cursor })
     }
 
@@ -851,28 +852,27 @@ impl McpServer {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Set the name hub URL. Use 'off' to turn name invites off. The owner page and hub workers use the new value on their next request."
+        description = "Request a name hub URL change. Use 'off' to turn name invites off. The owner must confirm the change on the Advanced page."
     )]
     async fn settings_set_hub(
         &self,
         Parameters(arguments): Parameters<UrlSettingArguments>,
     ) -> CallToolResult {
-        let data_dir = self.data_dir.as_path();
-        // `off` turns the hub off here, as an empty URL does.
-        let url = arguments.url.trim().trim_end_matches('/');
-        let stored = if url == HUB_OFF {
-            Some(HUB_OFF.to_owned())
-        } else if let Ok(stored) = crate::hub_client::hub_setting(url) {
-            stored
-        } else {
+        if crate::admin::normalized_hub(&arguments.url).is_err() {
             return tool_error("use an HTTPS hub URL, or 'off'");
-        };
-        if !arguments.dry_run
-            && crate::hub_client::set_hub_url(data_dir, &stored).is_err()
-        {
-            return tool_error("the hub setting could not be saved");
         }
-        let status = if arguments.dry_run { "validated" } else { "saved" };
+        let status = if arguments.dry_run {
+            "validated"
+        } else {
+            match self.ask(&Request::SetHub { url: arguments.url }) {
+                Ok(Response::Applied) => "saved",
+                Ok(Response::Pending) => "pending local confirmation",
+                Ok(Response::Error { code }) => {
+                    return refused("the hub setting", &code);
+                }
+                _ => return tool_error("the running node is unavailable"),
+            }
+        };
         tool_success_value(&SettingStatusOutput {
             status: status.to_owned(),
             restart_required: Some(false),
@@ -913,7 +913,7 @@ fn change_confirmed(data_dir: &std::path::Path, change: &ChangeRequest) -> bool 
             .ok()
             .flatten()
             .is_some_and(|value| value == limit.to_string()),
-        ChangeRequest::Policy { .. } => false,
+        ChangeRequest::Policy { .. } | ChangeRequest::Hub { .. } => false,
     }
 }
 
@@ -1218,7 +1218,8 @@ mod tests {
             &Some(hub.url.clone()),
         )
         .expect("the hub must store");
-        let server = served(directory.path(), shared_in(directory.path()));
+        let administration = shared_in(directory.path());
+        let server = served(directory.path(), administration.clone());
         let claimed = server
             .name_set(Parameters(NameArguments {
                 handle: "ana".to_owned(),
@@ -1241,6 +1242,9 @@ mod tests {
             }))
             .await;
         assert_eq!(changed.is_error, Some(false));
+        assert_eq!(decode(&changed)["status"], "pending local confirmation");
+        assert!(crate::hub_client::settings::hub_name(directory.path()).is_some());
+        administration.lock().unwrap().confirm_ui("hub").unwrap();
         assert_eq!(crate::hub_client::settings::hub_name(directory.path()), None);
     }
 

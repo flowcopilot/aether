@@ -37,15 +37,25 @@ pub fn valid_direct_invite_days(days: u64) -> bool {
 #[must_use]
 pub fn grant_is_low_risk_invite(grant: &aether_core::Grant) -> bool {
     grant.scope_id.as_str() == SCOPE
+        && grant.issuer_agent_id.as_str() == crate::identity::NODE_ISSUER
         && grant.approval_rule == aether_core::ApprovalRule::Automatic
+        && grant.access_mode == aether_core::AccessMode::ReadOnly
         && grant
             .capabilities
             .iter()
-            .any(|capability| capability.as_str() == crate::execution::GENERAL_SKILL)
+            .map(aether_core::CapabilityId::as_str)
+            .eq([crate::execution::GENERAL_SKILL])
         && grant
             .workspaces
             .iter()
-            .any(|workspace| workspace.as_str() == INVITE_WORKSPACE_ID)
+            .map(aether_core::WorkspaceId::as_str)
+            .eq([INVITE_WORKSPACE_ID])
+        && grant.expires_at > SystemTime::now()
+        && grant.expires_at.duration_since(grant.issued_at).is_ok_and(|lifetime| {
+            // Access signing dates the issue one second early for clock skew.
+            !lifetime.is_zero()
+                && lifetime <= Duration::from_secs(30 * 24 * 60 * 60 + 1)
+        })
 }
 
 /// The `format` value of an [`InvitationBundle`] without an Agent Card.
@@ -441,11 +451,6 @@ pub fn import_bundle(
     store
         .put_configuration(&bundle_key(&invitation.agent_id), &value)
         .map_err(|_| DirectError::Unavailable)?;
-    match card {
-        Some(card) => store.put_configuration(&card_key(&invitation.endpoint_id), card),
-        None => store.delete_configuration(&card_key(&invitation.endpoint_id)),
-    }
-    .map_err(|_| DirectError::Unavailable)?;
     // The same key under a new name is a rename: the old name goes.
     for old in contact_bundles(&store)? {
         if old.invitation.endpoint_id == invitation.endpoint_id
@@ -454,6 +459,11 @@ pub fn import_bundle(
             remove_contact_in(&store, &old.invitation.agent_id)?;
         }
     }
+    match card {
+        Some(card) => store.put_configuration(&card_key(&invitation.endpoint_id), card),
+        None => store.delete_configuration(&card_key(&invitation.endpoint_id)),
+    }
+    .map_err(|_| DirectError::Unavailable)?;
     Ok(invitation)
 }
 
@@ -991,6 +1001,22 @@ mod tests {
             .expect("the card must show");
         assert_eq!(card.name, "tudor");
         assert_eq!(card.skill_name, "General tasks");
+    }
+
+    #[test]
+    fn a_contact_rename_keeps_the_new_signed_card() {
+        let host = tempfile::tempdir().unwrap();
+        let caller = tempfile::tempdir().unwrap();
+        let endpoint = super::endpoint_id(caller.path()).unwrap();
+        let first = super::test_bundle_named(host.path(), &endpoint, "old-name", true);
+        let renamed =
+            super::test_bundle_named(host.path(), &endpoint, "new-name", true);
+        super::import_bundle(caller.path(), &first).unwrap();
+        super::import_bundle(caller.path(), &renamed).unwrap();
+        let store = store(caller.path());
+        let kept = super::contact_bundle(&store, "new-name").unwrap();
+        assert_eq!(super::contact_card(&store, &kept).unwrap().name, "new-name");
+        assert!(super::contact_bundle(&store, "old-name").is_err());
     }
 
     #[test]

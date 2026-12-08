@@ -28,9 +28,10 @@ _PLATFORM_HINT = (
 
 
 def _settings(ctx) -> Settings:
-    data_dir = ctx.get_config("data_dir", "") or default_data_dir()
+    value = ctx.get_config("data_dir", "")
+    data_dir = value.strip() if isinstance(value, str) else ""
     aether_bin = ctx.get_config("aether_bin", "") or "aether"
-    return Settings(data_dir, aether_bin)
+    return Settings(data_dir or default_data_dir(), aether_bin)
 
 
 def register(ctx) -> None:
@@ -43,7 +44,7 @@ def register(ctx) -> None:
     def data_dir(config) -> Path:
         """The platform's ``data_dir``, else the plugin's."""
         value = extra(config).get("data_dir")
-        return Path(value).expanduser() if value else settings.data_dir
+        return Path(value.strip()).expanduser() if isinstance(value, str) and value.strip() else settings.data_dir
 
     def is_connected(config) -> bool:
         return bool(extra(config).get("enabled")) or socket_path(data_dir(config)).exists()

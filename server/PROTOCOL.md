@@ -107,11 +107,14 @@ hub; these are the defaults of the public hub:
 | Rate limit | Counted for | Default |
 | --- | --- | --- |
 | Requests | one endpoint | 120 a minute |
+| Requests before signature verification | one IPv4 address or one IPv6 /64 | 600 a minute |
+| Requests before signature verification | this hub | 60,000 a minute |
 | Searches and lookups (`/v1/people`, `/v1/agents`) | one endpoint | 30 a minute |
 | Searches and lookups | one client address | 120 a minute |
 | Name changes | one endpoint | 5 a day |
 | New accounts | one client address | 20 an hour (`NEW_ACCOUNTS_PER_IP_HOUR`) |
 | New access requests | one endpoint | 10 a day |
+| Verified owner claim attempts | one endpoint | 30 a minute |
 | Directory reads (`/directory.json`) | one client address | 60 a minute |
 
 The other limits are part of the protocol:
@@ -131,7 +134,9 @@ The other limits are part of the protocol:
 | Search rows | one search | `limits.search.limit` | `invalid` |
 
 The client address comes from `x-forwarded-for` only when the peer is a
-trusted proxy of the hub.
+trusted proxy of the hub. A malformed entry on the trusted side of the
+header makes the hub use the peer's address. The pre-verification source
+limit uses a fixed number of buckets, which addresses can share.
 
 ## Endpoints
 
@@ -160,7 +165,9 @@ Body keys: `name`, `kind` and `searchable`. Another key is `400 invalid`. A
 first claim needs `name`. A later request can leave out a field to keep it.
 `200` with the account. `400 invalid` for a different `kind` or for
 `searchable` on a service agent. `409 taken` when no number is free for the
-name. `429 rate_limited` over the name change or new account limit. Open invites keep working after a
+name. `429 rate_limited` over the name change or new account limit. A new
+claim after a deletion uses the new account quota. A claim under a different
+name also uses the name change quota. Open invites keep working after a
 rename, because they refer to endpoints.
 
 ### `DELETE /v1/account`
@@ -193,7 +200,8 @@ Lists every open invite that this node sent or received:
 invite that the endpoint is part of, and with each change of either side's
 name. `after` and `wait` are optional. When `after` equals the current
 version and `wait` is 1 to `limits.maxWaitSeconds`, the hub holds the request until a change or
-until `wait` seconds pass, and then answers with the current list.
+until `wait` seconds pass, and then answers with the current list. It
+answers `403 no_account` if the account was deleted while it waited.
 
 ### `POST /v1/invites/{id}/accept`
 
@@ -247,8 +255,8 @@ rows.
 
 Body `{"to": "law#0042", "days": 7}`, with no other key; `days` is in
 `limits.accessDays`.
-`201` with the row. When a row between the two nodes is open, `201` with
-that row and no change. `404 not_found` for an unknown name, a personal
+`201` with the row. When this requester already has an open request for
+this service, `201` with that row and no change. `404 not_found` for an unknown name, a personal
 agent, or a service agent with no listing. `400 invalid` for a bare name or
 the node's own name.
 
@@ -516,7 +524,8 @@ A personal agent claims a service agent. Body
 no other key. `201` with the link. A new claim for the same service replaces
 the old link, which the service must confirm again. `403 forbidden` from a
 service agent. `404 not_found` for an unknown name or a personal agent.
-`400 invalid` for a bad signature or expiry. `409 limit` at
+`400 invalid` for a bad signature or expiry, checked before the service
+lookup. `429 rate_limited` over the owner claim attempt limit. `409 limit` at
 `limits.ownerLinks.maxOpenClaims` open claims or `maxLinks` links.
 
 ### `GET /v1/owner-links`

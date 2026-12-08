@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { NodeSocket } from "../src/node-socket.ts";
-import { MAX_TASKS } from "../src/protocol.ts";
+import { MAX_LINE, MAX_TASKS } from "../src/protocol.ts";
 import type { NodeMessage } from "../src/protocol.ts";
 import { FakeNode, contract } from "./fake-node.ts";
 
@@ -39,6 +39,8 @@ test("reads a task split over two writes, reconnects, and stops on abort", async
     await fake.accept();
     assert.deepEqual(await fake.read(), ready);
     assert.deepEqual(statuses, [true, false, true]);
+    assert.equal(node.send({ type: "result", id: "too-large", text: "é".repeat(MAX_LINE / 2) }), false);
+    assert.deepEqual(await fake.read(), { type: "failed", id: "too-large" });
     assert.equal(node.send({ type: "progress", id: "t1" }), true);
     assert.deepEqual(await fake.read(), { type: "progress", id: "t1" });
 

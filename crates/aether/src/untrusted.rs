@@ -44,34 +44,22 @@ pub fn multi_line(text: &str, max_bytes: usize) -> String {
 
 /// The part of `text` that starts at byte `offset` and has at most
 /// `max_bytes` bytes, with the offset of the next part, or `None` at the
-/// end. An offset inside a character moves back to the start of it.
+/// end.
+///
+/// An offset inside a character moves back to its start. When no character fits, the empty part has no next offset.
 #[must_use]
 pub fn chunk(text: &str, offset: usize, max_bytes: usize) -> (&str, Option<usize>) {
-    let start = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .take_while(|index| *index <= offset)
-        .last()
-        .unwrap_or(0);
+    let start = text.floor_char_boundary(offset);
     let rest = text.get(start..).unwrap_or_default();
     let part = cut(rest, max_bytes);
     let end = start.saturating_add(part.len());
-    (part, (end < text.len()).then_some(end))
+    (part, (!part.is_empty() && end < text.len()).then_some(end))
 }
 
 /// The longest start of `text` with at most `max_bytes` bytes that ends on a
 /// character boundary.
 fn cut(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let end = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .take_while(|index| *index <= max_bytes)
-        .last()
-        .unwrap_or(0);
-    text.get(..end).unwrap_or_default()
+    text.get(..text.floor_char_boundary(max_bytes)).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -90,6 +78,7 @@ mod tests {
         assert_eq!((first, next), ("a", Some(1)));
         let (second, next) = chunk("aéb", 2, 10);
         assert_eq!((second, next), ("éb", None));
-        assert_eq!(chunk("abc", 10, 2), ("c", None));
+        assert_eq!(chunk("abc", 10, 2), ("", None));
+        assert_eq!(chunk("éb", 0, 1), ("", None));
     }
 }

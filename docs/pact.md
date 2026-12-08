@@ -36,6 +36,10 @@ cargo run -p aether -- node serve --policy policy.json --data-dir ./.aether/node
   --port 0 --admin-port 3000 --pact-listen 127.0.0.1:8080
 ```
 
+Open the private sign-in link in the file named by `sessionFile` in the
+`admin_listening` event. Use that browser session to open consent links.
+The link in the `url` field does not sign you in.
+
 A personal agent reads the Agent Card at
 `<publicUrl>/a2a/<brand>/.well-known/agent-card.json` (or at
 `<publicUrl>/.well-known/agent-card.json` when there is one Brand). The card

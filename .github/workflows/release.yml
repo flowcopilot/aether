@@ -67,7 +67,7 @@ jobs:
         run: |
           if [ -z "$VERSION" ]; then
             echo "args=--auto" >> "$GITHUB_OUTPUT"
-          elif printf '%s' "$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+          elif [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "args=--version $VERSION" >> "$GITHUB_OUTPUT"
           else
             echo "The version must have the form MAJOR.MINOR.PATCH" >&2
@@ -113,7 +113,7 @@ jobs:
         shell: bash
         run: |
           version=$(python3 scripts/release.py version)
-          if [[ -n "$TAG" && "$TAG" != "v$version" ]]; then
+          if [[ "$TAG" != "v$version" ]]; then
             echo "The tag must match workspace.package.version: v$version" >&2
             exit 1
           fi

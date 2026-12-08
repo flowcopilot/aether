@@ -131,11 +131,13 @@ class Host:
 
     def __init__(self) -> None:
         self.turns: dict[str, list[str]] = {}
+        self.chats: dict[str, str] = {}
         self.stopped: list[str] = []
 
-    def start(self, task_id: str, message: str) -> str:
-        self.turns.setdefault(task_id, []).append(message)
-        return task_id
+    def start(self, turn: node.Turn, message: str) -> str:
+        self.turns.setdefault(turn.id, []).append(message)
+        self.chats[turn.id] = turn.chat_id
+        return turn.id
 
     def stop(self, task_id: str) -> None:
         self.stopped.append(task_id)
@@ -160,8 +162,8 @@ class TranscriptTest(unittest.TestCase):
         received: list[dict] = []
 
         def on_message(message: dict) -> None:
-            received.append(message)
             tasks.receive(message)
+            received.append(message)
 
         link = node.NodeLink(path, on_message, lambda up: None if up else tasks.close(), retry=0.01)
         tasks = node.Tasks(send=link.send, start=host.start, stop=host.stop)
@@ -180,12 +182,13 @@ class TranscriptTest(unittest.TestCase):
                     continue
                 # The host answers only after the plugin has read every node line.
                 _wait(lambda: len(received) == sent, "the plugin must read the node's lines")
+                chat = host.chats[message["id"]]
                 if message["type"] == "progress":
-                    tasks.progress(message["id"])
+                    tasks.progress(chat)
                 elif message["type"] == "result":
-                    tasks.result(message["id"], message["text"])
+                    tasks.result(chat, message["text"])
                 elif message["type"] == "failed":
-                    tasks.failed(message["id"])
+                    tasks.failed(chat)
                 if not ignored:
                     self.assertEqual(fake.read(), message)
             elif "node" in step:
@@ -257,6 +260,10 @@ class NodeLinkTest(unittest.TestCase):
         fake.accept()
         self.assertEqual(fake.read(), READY)
         self.assertTrue(runner.is_alive())
+        self.assertFalse(link.send({"type": "result", "id": "too-large", "text": "é" * (node.MAX_LINE // 2)}))
+        self.assertEqual(fake.read(), {"type": "failed", "id": "too-large"})
+        self.assertTrue(link.send({"type": "result", "id": "other", "text": "valid answer"}))
+        self.assertEqual(fake.read(), {"type": "result", "id": "other", "text": "valid answer"})
 
 
 class TasksTest(unittest.TestCase):
@@ -269,6 +276,45 @@ class TasksTest(unittest.TestCase):
         tasks = node.Tasks(send=sent.append, start=start, stop=lambda handle: None)
         tasks.receive({"type": "task", "id": "task-1", "instructions": "", "text": "hi"})
         self.assertEqual(sent, [{"type": "failed", "id": "task-1"}])
+
+    def test_only_the_current_turn_can_answer_a_task(self) -> None:
+        sent: list[dict] = []
+        host = Host()
+        tasks = node.Tasks(send=sent.append, start=host.start, stop=host.stop)
+        message = {"type": "task", "id": "t1", "instructions": "", "text": "hello"}
+        tasks.receive(message)
+        old_chat = host.chats["t1"]
+        tasks.close()
+        tasks.receive(message)
+        tasks.progress(old_chat)
+        tasks.result(old_chat, "old reply")
+        tasks.result(host.chats["t1"], "new reply")
+        self.assertEqual(sent, [{"type": "result", "id": "t1", "text": "new reply"}])
+
+    def test_closing_one_turn_does_not_prevent_stopping_the_others(self) -> None:
+        host = Host()
+
+        def stop(task_id: str) -> None:
+            if task_id == "t1":
+                raise RuntimeError("Event loop is closed")
+            host.stop(task_id)
+
+        tasks = node.Tasks(send=lambda _: None, start=host.start, stop=stop)
+        for task_id in ("t1", "t2"):
+            tasks.receive({"type": "task", "id": task_id, "instructions": "", "text": "hello"})
+        with self.assertLogs("aether_plugin_core.node", "ERROR"):
+            tasks.close()
+        self.assertEqual(host.stopped, ["t2"])
+
+
+class NodeMessageTest(unittest.TestCase):
+    def test_task_fields_must_be_strings(self) -> None:
+        for payload in (
+            {"id": "t1", "text": "hello"},
+            {"id": "t1", "instructions": "hello", "text": 1},
+        ):
+            with self.subTest(payload=payload):
+                self.assertIsNone(node.parse_node_line(json.dumps({"type": "task", **payload}).encode()))
 
 
 FAKE_MCP_SERVER = textwrap.dedent(
@@ -299,6 +345,8 @@ FAKE_MCP_SERVER = textwrap.dedent(
             failed = params["name"] != "aether.task.send"
             text = json.dumps({"tool": params["name"], "arguments": params["arguments"], "argv": sys.argv[1:], "pid": os.getpid()})
             reply = {"jsonrpc": "2.0", "id": message["id"], "result": {"content": [{"type": "text", "text": text}], "isError": failed}}
+            if params["name"] == "invalid":
+                reply["result"] = ["not a tool result"]
         else:
             continue
         sys.stdout.write(json.dumps(reply) + "\\n")
@@ -364,6 +412,11 @@ class McpClientTest(unittest.TestCase):
         is_error, _ = mcp_client.call_tool(self.command, "aether.inbox.read", {}, timeout=10)
         self.assertTrue(is_error)
 
+    def test_a_malformed_reply_is_reported_as_an_mcp_error(self) -> None:
+        with self.assertRaisesRegex(mcp_client.McpError, "invalid result"):
+            self._send("invalid")
+        self.assertEqual(self._send()["tool"], "aether.task.send")
+
     def test_a_missing_command_is_an_mcp_error(self) -> None:
         with self.assertRaises(mcp_client.McpError):
             mcp_client.call_tool(["/nonexistent/aether"], "aether.agents.list", {}, timeout=5)
@@ -413,6 +466,17 @@ class McpClientTest(unittest.TestCase):
         reply = json.loads(send["handler"]({"agent": "ana#0042", "unknown": ""}))
         self.assertEqual(reply["tool"], "aether.task.send")
         self.assertEqual(reply["arguments"], {"agent": "ana#0042", "unknown": ""})
+
+    def test_inbound_tasks_cannot_use_the_callers_tools(self) -> None:
+        context = Context()
+        tools.register_tools(context, tools.Settings(Path("/data"), str(self.aether)))
+        token = tools.inbound_aether.set(True)
+        try:
+            for tool in context.tools.values():
+                self.assertIn("error", json.loads(tool["handler"]({})))
+            self.assertFalse((Path(self._directory.name) / "calls").exists())
+        finally:
+            tools.inbound_aether.reset(token)
 
     def test_no_send_tools_without_the_aether_command(self) -> None:
         context = Context()

@@ -63,7 +63,8 @@ cargo run -p aether -- mcp serve --socket /path/to/node/admin.sock
 ```
 
 Start the UI with a live node by adding `--admin-port`. The node writes an
-`admin_listening` event with its local HTTPS URL.
+`admin_listening` event with its local HTTPS URL. Open the sign-in link
+in the owner-only file named by `sessionFile`. Do not share that link.
 
 ```sh
 AETHER_CODEX_BIN=/tmp/aether-proof/fake-codex \
@@ -142,9 +143,10 @@ cargo run -p aether -- node directory \
   resolve test-agent
 ```
 
-Use the same command with `renew /tmp/aether-record.json`,
-`search test`, or `revoke /tmp/aether-record.json`. `control test-record`
-creates public test data. Do not use its signing key for a real node. A
+Use the same command with `renew /tmp/aether-record.json`
+or `search test`. To revoke a record from a real node, use
+`revoke /path/to/record.json --data-dir /path/to/signing-node`.
+The `control test-record` command creates public test data. Do not use its signing key for a real node. A
 directory client pins both the HTTPS certificate and the record signing key.
 
 Use `sync` to save ordered directory changes in a node data directory. The

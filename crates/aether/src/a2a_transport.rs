@@ -7,12 +7,10 @@ use crate::{
     proof::{Identity, ProofError, ProofNode, SubmissionInput},
     transport::{
         A2aCancel, A2aPartContent, A2aRequest, A2aTaskStatus, Frame, FrameKind,
-        MAX_EXCHANGE_BYTES, MAX_FRAMES, TransportError, event_payload,
+        MAX_EXCHANGE_BYTES, MAX_FRAME_BYTES, MAX_FRAMES, TransportError, event_payload,
         text_result_payload, text_result_payload_with_progress,
     },
 };
-
-const EVENT_PAGE_BYTE_BUDGET: usize = MAX_EXCHANGE_BYTES - 65_536;
 
 pub struct A2aTransport<'a, T, P> {
     proof: &'a ProofNode<T, P>,
@@ -113,6 +111,27 @@ impl<'a, T, P> A2aTransport<'a, T, P> {
         let status = a2a_status(state);
         let result_text = wire_result_text(state, result)?;
         let mut response = Vec::with_capacity(events.len().saturating_add(1));
+        let result_frame = |cursor, more_events| Frame {
+            task_id: Some(sent_task_id.clone()),
+            ..Frame::reply_to(
+                &frame,
+                FrameKind::Result,
+                text_result_payload_with_progress(
+                    &sent_task_id,
+                    status.clone(),
+                    &result_text,
+                    cursor,
+                    more_events,
+                ),
+            )
+        };
+        // Reserve for the result, counting each four-byte frame prefix. A
+        // maximal cursor and present flag bound the actual result metadata.
+        let result_bytes = serde_json::to_vec(&result_frame(i64::MAX, true))
+            .map_err(|_| TransportError::BadFrame)?
+            .len();
+        let event_budget =
+            MAX_EXCHANGE_BYTES.saturating_sub(result_bytes.saturating_add(4));
         let mut exchange_bytes = 0usize;
         let mut cursor = last_sequence;
         for event in events {
@@ -128,9 +147,11 @@ impl<'a, T, P> A2aTransport<'a, T, P> {
                     ),
                 )
             };
-            let frame_bytes =
-                serde_json::to_vec(&event_frame).map_or(0, |encoded| encoded.len());
-            if exchange_bytes.saturating_add(frame_bytes) > EVENT_PAGE_BYTE_BUDGET {
+            let frame_bytes = serde_json::to_vec(&event_frame)
+                .map_err(|_| TransportError::BadFrame)?
+                .len()
+                .saturating_add(4);
+            if exchange_bytes.saturating_add(frame_bytes) > event_budget {
                 more_events = true;
                 break;
             }
@@ -138,20 +159,13 @@ impl<'a, T, P> A2aTransport<'a, T, P> {
             cursor = event.sequence;
             response.push(event_frame);
         }
-        response.push(Frame {
-            task_id: Some(sent_task_id.clone()),
-            ..Frame::reply_to(
-                &frame,
-                FrameKind::Result,
-                text_result_payload_with_progress(
-                    &sent_task_id,
-                    status,
-                    &result_text,
-                    cursor,
-                    more_events,
-                ),
-            )
-        });
+        let result = result_frame(cursor, more_events);
+        if serde_json::to_vec(&result).map_err(|_| TransportError::BadFrame)?.len()
+            > MAX_FRAME_BYTES
+        {
+            return Err(TransportError::ExchangeTooLarge);
+        }
+        response.push(result);
         Ok(response)
     }
 
@@ -177,7 +191,15 @@ impl<'a, T, P> A2aTransport<'a, T, P> {
                 &EndpointId::new(authenticated_endpoint),
                 &frame.scope_id,
             )
-            .map_err(map_error)?;
+            .map_err(|error| match error {
+                ProofError::Store(StoreError::NotFound) => {
+                    TransportError::PermissionDenied
+                }
+                ProofError::Store(StoreError::InvalidState) => {
+                    TransportError::InvalidOrder
+                }
+                error => map_error(error),
+            })?;
         let event = self
             .proof
             .events_after(&stored_task_id, 0)

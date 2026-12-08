@@ -11,28 +11,28 @@ set -eu
 
 here="$(cd "$(dirname "$0")" && pwd)"
 . "$here/../scripts/lib.sh"
-compose="docker compose -f $here/compose.yml"
-call="python3 $here/mcp-call.py"
+compose() { docker compose -f "$here/compose.yml" "$@"; }
+call() { python3 "$here/mcp-call.py" "$@"; }
 live="$(live_model "${DEMO_MODEL:-}")"
 
 logs() {
-  $compose ps -a
-  $compose logs --tail 40 alice bob model-alice model-bob 2>&1 || true
-  $compose exec -T alice cat /opt/data/logs/demo/node.log 2>/dev/null || true
-  $compose exec -T bob cat /root/.openclaw/logs/demo/node.log 2>/dev/null || true
+  compose ps -a
+  compose logs --tail 40 alice bob model-alice model-bob 2>&1 || true
+  compose exec -T alice cat /opt/data/logs/demo/node.log 2>/dev/null || true
+  compose exec -T bob cat /home/node/.openclaw/logs/demo/node.log 2>/dev/null || true
 }
 
 down() {
-  [ -n "${KEEP:-}" ] || $compose down -v >/dev/null 2>&1 || true
+  [ -n "${KEEP:-}" ] || compose down -v >/dev/null 2>&1 || true
 }
 
 trap down EXIT INT TERM
-$compose down -v >/dev/null 2>&1 || true
-$compose up -d --build >/dev/null 2>&1 || fail "docker compose up failed"
+compose down -v >/dev/null 2>&1 || true
+compose up -d --build >/dev/null 2>&1 || fail "docker compose up failed"
 
 gateways_ready() {
-  $compose logs alice 2>&1 | grep -qF 'aether connected' \
-    && $compose logs bob 2>&1 | grep -qF '[gateway] ready'
+  compose logs alice 2>&1 | grep -qF 'aether connected' \
+    && compose logs bob 2>&1 | grep -qF '[gateway] ready'
 }
 
 # Each agent connects to its node's agent.sock a few seconds after start.
@@ -45,7 +45,7 @@ bob_agent="$(printf '%s\n' "$agents" | sed -n 's/^BOB_AGENT=//p')"
 echo "ok: bob can send to '$alice_agent' and alice can send to '$bob_agent'"
 
 answered() {
-  result="$($call "$1" aether.task.send "{\"agent\":\"$2\",\"text\":\"$3\"}" 2>&1)" || true
+  result="$(call "$1" aether.task.send "$(python3 -c 'import json,sys; print(json.dumps(dict(agent=sys.argv[1], text=sys.argv[2])))' "$2" "$3")" 2>&1)" || true
   printf '%s\n' "$result" | grep -qF '"status":"answered"'
 }
 
@@ -79,7 +79,7 @@ if [ -z "$live" ]; then
   # Each model got the task in the Aether frame, so the task went through
   # the agent and not around it.
   for name in alice bob; do
-    $compose logs "model-$name" 2>&1 | grep -qF '"aetherTask":true' \
+    compose logs "model-$name" 2>&1 | grep -qF '"aetherTask":true' \
       || fail "the model of $name did not get the framed Aether task"
   done
   echo "ok: both models got the framed Aether task"
@@ -87,22 +87,22 @@ if [ -z "$live" ]; then
   # A task from another person gets no send tool: it cannot send tasks with
   # the owner's access.
   for name in alice bob; do
-    $compose logs --no-log-prefix "model-$name" 2>&1 | grep -F '"aetherTask":true' \
+    compose logs --no-log-prefix "model-$name" 2>&1 | grep -F '"aetherTask":true' \
       | grep -qE '"aether_|"aether__' && fail "an Aether task on $name got a send tool"
   done
   echo "ok: the Aether tasks got no send tool"
 
   # The owners' own agents get the send tools, so each owner can ask their
   # agent to send a task to the other person.
-  $compose exec -T alice hermes chat -q 'e2e owner probe' >/dev/null 2>&1 \
+  compose exec -T alice hermes chat -q 'e2e owner probe' >/dev/null 2>&1 \
     || fail "hermes chat failed on alice"
-  $compose logs --no-log-prefix model-alice 2>&1 | grep -F 'e2e owner probe' \
+  compose logs --no-log-prefix model-alice 2>&1 | grep -F 'e2e owner probe' \
     | grep -qF '"aether_task_send"' || fail "alice's Hermes has no aether_task_send"
   # OpenClaw adds text after the message, so find it by the mock's
   # mainProbe flag, which matches 'e2e main probe' anywhere in the request.
-  $compose exec -T bob openclaw agent --agent main --message 'e2e main probe' >/dev/null 2>&1 \
+  compose exec -T bob openclaw agent --agent main --message 'e2e main probe' >/dev/null 2>&1 \
     || fail "openclaw agent failed on bob"
-  $compose logs --no-log-prefix model-bob 2>&1 | grep -F '"mainProbe":true' \
+  compose logs --no-log-prefix model-bob 2>&1 | grep -F '"mainProbe":true' \
     | grep -qF 'aether__aether-task-send' || fail "bob's OpenClaw has no aether task send tool"
   echo "ok: the owners' agents have the send tools"
 fi

@@ -22,8 +22,8 @@ invite() {
 }
 
 save_token() {
-  token_path="$1"
-  invite | docker run --rm -i --mount "source=$state,target=/state" --entrypoint sh "$node_image" -c "umask 077; cat > $token_path"
+  invite | docker run --rm -i --mount "source=$state,target=/state" --entrypoint sh "$node_image" \
+    -c 'umask 077; cat > "$1"' sh "$1"
 }
 
 trap cleanup EXIT INT TERM

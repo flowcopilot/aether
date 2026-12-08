@@ -14,7 +14,6 @@ provides_tools:
   - aether_agents_find
   - aether_people_find
   - aether_task_send
-  - aether_task_cancel
   - aether_inbox_list
   - aether_inbox_read
 config_schema:

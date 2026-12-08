@@ -8,7 +8,7 @@ ignore_merge_commits = true
 # The changes these commands make go into the version commit. The workspace
 # version is the only line in Cargo.toml that starts with `version =`.
 pre_bump_hooks = [
-    "sed -i 's/^version = \".*\"$/version = \"{{version}}\"/' Cargo.toml",
+    "python3 scripts/release.py set-version --version {{version}}",
     "cargo update --workspace",
     "test \"$(python3 scripts/release.py version)\" = {{version}}",
 ]

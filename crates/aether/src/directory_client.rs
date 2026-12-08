@@ -10,7 +10,7 @@ use aether_store::DirectoryEventType;
 use crate::{
     discovery::{
         DiscoveryError, validate_record,
-        wire::{self, WireDirectoryEvent, WireRecord},
+        wire::{self, WireDirectoryEvent, WireRecord, WireRevocation},
     },
     pinned_json::{self, HttpError, PinnedJsonClient},
     transport::{self, Frame, TransportError},
@@ -113,10 +113,13 @@ impl DirectoryClient {
 
     pub async fn revoke(
         &self,
-        record: &WireRecord,
+        revocation: &WireRevocation,
     ) -> Result<(), DirectoryClientError> {
         pinned_json::send(
-            self.http.client().delete(self.record_url(&record.agent_id)?).json(record),
+            self.http
+                .client()
+                .delete(self.record_url(&revocation.agent_id)?)
+                .json(revocation),
             &[StatusCode::NO_CONTENT],
         )
         .await?;
@@ -294,7 +297,7 @@ pub async fn sync_directory(
     let store = aether_store::NodeStore::in_dir(data_dir)?;
     let mut cursor = store.directory_cursor(directory, &trusted_key)?;
     let mut records = 0usize;
-    loop {
+    for _ in 0..wire::SYNC_PAGES {
         let changes = client.events_after(cursor).await?;
         if changes.is_empty() {
             return Ok((cursor, records));
@@ -322,6 +325,7 @@ pub async fn sync_directory(
             store.advance_directory_cursor(directory, &trusted_key, cursor)?;
         }
     }
+    Ok((cursor, records))
 }
 
 pub fn cached_directory_record(
@@ -672,7 +676,12 @@ mod tests {
             client.search("test").await.expect("record must search"),
             vec![record.clone()]
         );
-        client.revoke(&record).await.expect("record must revoke");
+        let revocation = super::WireRevocation::sign(
+            &record,
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        )
+        .expect("owner can sign a revocation");
+        client.revoke(&revocation).await.expect("record must revoke");
         let events = client.events_after(0).await.expect("events must load");
         assert_eq!(
             events.iter().map(|event| event.event).collect::<Vec<_>>(),

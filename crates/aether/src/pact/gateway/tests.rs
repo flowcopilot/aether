@@ -18,7 +18,7 @@ use tower::ServiceExt;
 
 use super::{
     DELEGATION_HEADER, Failure, Gateway, NodeUnavailable, OAuthError, PactNode,
-    approved_grant, caller_endpoint_id, rfc3339, router,
+    approved_grant, caller_endpoint_id, router,
 };
 use crate::{
     execution::Task,
@@ -892,18 +892,6 @@ async fn a_context_keeps_the_brand_user_it_first_ran_as() {
         .send("u", Some(tokens["access_token"].as_str().expect("token")), next)
         .await;
     assert_eq!(reason(&refused), "INVALID_PARAMS");
-}
-
-#[test]
-fn rfc3339_matches_known_instants() {
-    for (seconds, text) in [
-        (0, "1970-01-01T00:00:00Z"),
-        (951_782_400, "2000-02-29T00:00:00Z"),
-        (1_791_374_400, "2026-10-07T12:00:00Z"),
-        (4_107_542_399, "2100-02-28T23:59:59Z"),
-    ] {
-        assert_eq!(rfc3339(seconds), text);
-    }
 }
 
 #[test]

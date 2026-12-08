@@ -37,6 +37,12 @@ export function createDispatch(options: DispatchOptions): Dispatch {
       peer: { kind: "direct", id: task.id },
       dmScope: "per-account-channel-peer",
     });
+    if (route.dmScope !== "per-account-channel-peer") {
+      // Do not admit a task into a shared conversation, even if a routing
+      // binding overrides the requested scope.
+      hooks.onTerminal("failed");
+      return;
+    }
 
     const ingress = await channelRuntime.inbound.ingress.resolveStable({
       channelId: CHANNEL_ID,
@@ -54,6 +60,9 @@ export function createDispatch(options: DispatchOptions): Dispatch {
       dmPolicy: "allowlist",
       allowFrom: [NODE_SENDER_ID],
     });
+    if (task.signal.aborted) {
+      return;
+    }
     if (ingress.ingress.admission !== "dispatch") {
       hooks.onTerminal("failed");
       return;

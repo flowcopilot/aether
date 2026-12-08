@@ -15,8 +15,9 @@ use super::{
     },
     wire::{
         A2aRequest, A2aTask, A2aTaskStatus, ALPN, EVENT_CURSOR, EVENT_SEQUENCE, Frame,
-        FrameKind, HANDSHAKE_TIMEOUT, MORE_EVENTS, RETRY_AFTER_MS, STREAM_TIMEOUT,
-        TASK_POLL_DEADLINE, TransportError, overload_retry_wait, task_poll_delay,
+        FrameKind, HANDSHAKE_TIMEOUT, MAX_EXCHANGE_BYTES, MAX_FRAMES, MORE_EVENTS,
+        RETRY_AFTER_MS, STREAM_TIMEOUT, TASK_POLL_DEADLINE, TransportError,
+        overload_retry_wait, task_poll_delay,
     },
 };
 
@@ -76,19 +77,35 @@ impl Link {
         remote: iroh::EndpointAddr,
         request: Frame,
     ) -> Result<Vec<Frame>, TransportError> {
+        let mut request = request;
         let response = match std::mem::take(&mut self.state) {
             LinkState::Kept(connection) => {
-                if let Ok(response) =
-                    exchange_stream(&connection, request.clone()).await
-                {
-                    self.state = LinkState::Kept(connection);
-                    response
-                } else {
-                    // The host closed the kept connection: an older host
-                    // serves one stream for each connection.
-                    connection.close(0u32.into(), b"done");
-                    self.state = LinkState::OneStreamEach;
-                    self.connect_and_exchange(endpoint, remote, request.clone()).await?
+                match exchange_stream(&connection, request.clone()).await {
+                    Ok(response) => {
+                        self.state = LinkState::Kept(connection);
+                        response
+                    }
+                    Err(error) => {
+                        connection.close(0u32.into(), b"done");
+                        // The previous stream may already have reached the host.
+                        // Retry only an idempotent Request, with a new replay identity.
+                        if request.kind != FrameKind::Request {
+                            return Err(error);
+                        }
+                        let mut payload: A2aRequest =
+                            serde_json::from_value(request.payload)
+                                .map_err(|_| TransportError::BadFrame)?;
+                        if payload.idempotency_key.is_empty() {
+                            return Err(error);
+                        }
+                        self.state = LinkState::OneStreamEach;
+                        payload.request_nonce = Uuid::new_v4().to_string();
+                        request.exchange_id = Uuid::new_v4().to_string();
+                        request.payload = serde_json::to_value(payload)
+                            .map_err(|_| TransportError::BadFrame)?;
+                        self.connect_and_exchange(endpoint, remote, request.clone())
+                            .await?
+                    }
                 }
             }
             state => {
@@ -268,7 +285,7 @@ pub fn response_last_event_sequence(response: &[Frame]) -> u64 {
 
 /// `true` when the final frame's task snapshot reports durable events
 /// beyond the page this response carried (see
-/// [`text_result_payload_with_progress`]).
+/// [`text_result_payload_with_progress`](super::wire::text_result_payload_with_progress)).
 #[must_use]
 pub fn response_more_events_remain(response: &[Frame]) -> bool {
     response.last().filter(|frame| frame.kind == FrameKind::Result).is_some_and(
@@ -298,6 +315,7 @@ pub(super) async fn request_with_polling_on(
     // must not have the earlier pages silently dropped in favor of only the
     // last poll's response.
     let mut collected: Vec<Frame> = Vec::new();
+    let mut collected_bytes = 0usize;
     let mut link = Link::default();
     let mut polls: u32 = 0;
     let mut overloaded_since: Option<std::time::Instant> = None;
@@ -346,6 +364,14 @@ pub(super) async fn request_with_polling_on(
         let done = is_error || (terminal && !more_events);
         for frame in response {
             if frame.kind == FrameKind::Event || done {
+                let bytes =
+                    serde_json::to_vec(&frame).map_err(|_| TransportError::BadFrame)?;
+                collected_bytes = collected_bytes.saturating_add(bytes.len());
+                if collected_bytes > MAX_EXCHANGE_BYTES.saturating_mul(8)
+                    || collected.len() >= MAX_FRAMES.saturating_mul(32)
+                {
+                    return Err(TransportError::ExchangeTooLarge);
+                }
                 collected.push(frame);
             }
         }

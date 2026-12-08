@@ -2,22 +2,23 @@
 //! `codex app-server` process that the node starts.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{ChildStdin, Stdio},
+    process::Stdio,
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver},
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use process_wrap::std::{ChildWrapper, CommandWrap};
 use serde_json::{Value, json};
 
-use super::{EarlyCancels, write_json_line};
+use super::{EarlyCancels, json_line};
 use crate::{
     execution::{
         Agent, ExecutionError, ExecutionEvent, TurnContext, agent_instructions,
@@ -174,16 +175,45 @@ pub struct CodexAppServer {
 /// The turns that run now, and the cancels for turns that do not.
 #[derive(Default)]
 struct Turns {
-    active: BTreeMap<String, ActiveTurn>,
+    active: BTreeMap<String, Arc<TurnStop>>,
     cancels: EarlyCancels,
 }
 
-#[derive(Clone)]
-struct ActiveTurn {
-    thread_id: String,
-    turn_id: String,
-    input: Arc<Mutex<ChildStdin>>,
-    next_id: Arc<AtomicU64>,
+#[derive(Default)]
+struct TurnStop {
+    requested: AtomicBool,
+    process: Mutex<Weak<RunningAppServer>>,
+}
+
+impl TurnStop {
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    fn attach(&self, process: &Arc<RunningAppServer>) {
+        *self.process.lock().unwrap_or_else(PoisonError::into_inner) =
+            Arc::downgrade(process);
+    }
+
+    fn cancel(&self) {
+        if self.requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let process =
+            self.process.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if process.strong_count() == 0 {
+            // Startup checks the request before it uses the newly attached process.
+            return;
+        }
+        // The session sends the cooperative interrupt. If it is stuck in
+        // an event callback, this watchdog still reaps the child.
+        let _ = std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(INTERRUPT_GRACE.saturating_add(PIPE_POLL));
+            if let Some(process) = process.upgrade() {
+                process.stop();
+            }
+        });
+    }
 }
 
 /// Codex features that run code or reach services outside the turn's
@@ -287,12 +317,10 @@ impl CodexAppServer {
         &self,
         session: &AppServerSession,
         workspace: &Path,
-        task_id: &str,
         thread_id: &str,
         remote_text: &str,
         events: &mut dyn FnMut(ExecutionEvent),
     ) -> Result<String, ExecutionError> {
-        self.cancelled_early(task_id)?;
         // No `thread/goal/set` token budget: real Codex rejects goals on an
         // ephemeral thread, and the thread stays ephemeral so remote task
         // text never lands in the node owner's Codex history. The turn is
@@ -306,47 +334,18 @@ impl CodexAppServer {
             .pointer("/result/turn/id")
             .and_then(Value::as_str)
             .ok_or(ExecutionError::Protocol)?;
-        let active = ActiveTurn {
-            thread_id: thread_id.to_owned(),
-            turn_id: turn_id.to_owned(),
-            input: Arc::clone(&session.input),
-            next_id: Arc::clone(&session.next_id),
-        };
-        {
-            let mut turns =
-                self.turns.lock().map_err(|_| ExecutionError::Unavailable)?;
-            // The turn has started; dropping the session stops it.
-            if turns.cancels.take(task_id) {
-                return Err(ExecutionError::Cancelled);
-            }
-            turns.active.insert(task_id.to_owned(), active);
-        }
         session.wait_for_turn(thread_id, turn_id, events)
-    }
-
-    /// `Cancelled` when a cancel for `task_id` came before its turn started.
-    fn cancelled_early(&self, task_id: &str) -> Result<(), ExecutionError> {
-        if self
-            .turns
-            .lock()
-            .map_err(|_| ExecutionError::Unavailable)?
-            .cancels
-            .take(task_id)
-        {
-            return Err(ExecutionError::Cancelled);
-        }
-        Ok(())
     }
 
     fn start(
         &self,
         ctx: &TurnContext,
+        stop: Arc<TurnStop>,
         events: &mut dyn FnMut(ExecutionEvent),
     ) -> Result<String, ExecutionError> {
         if Instant::now() >= ctx.deadline {
             return Err(ExecutionError::Timeout);
         }
-        self.cancelled_early(&ctx.task_id)?;
         let task_folder = if self.limits.sandbox == CodexSandbox::TaskFolder {
             Some(TaskFolder::create(&ctx.workspace, &ctx.task_id)?)
         } else {
@@ -374,13 +373,22 @@ impl CodexAppServer {
                 spawn_environment(&self.limits.environment, None),
             ),
         };
-        let session =
-            AppServerSession::spawn(&binary, &arguments, ctx.deadline, &environment);
+        if stop.requested() {
+            return Err(ExecutionError::Cancelled);
+        }
+        let session = AppServerSession::spawn(
+            &binary,
+            &arguments,
+            ctx.deadline,
+            &environment,
+            stop,
+            task_folder,
+        );
         drop(spawn_guard);
         let session = session?;
         session.request("initialize", &initialize_params(), events)?;
         let thread_id = self.start_thread(&session, &workspace, &ctx.skill, events)?;
-        self.run_turn(&session, &workspace, &ctx.task_id, &thread_id, &ctx.text, events)
+        self.run_turn(&session, &workspace, &thread_id, &ctx.text, events)
     }
 }
 
@@ -574,7 +582,17 @@ impl Agent for CodexAppServer {
         ctx: &TurnContext,
         events: &mut dyn FnMut(ExecutionEvent),
     ) -> Result<String, ExecutionError> {
-        let result = self.start(ctx, events);
+        let stop = Arc::new(TurnStop::default());
+        {
+            let mut turns =
+                self.turns.lock().map_err(|_| ExecutionError::Unavailable)?;
+            if turns.cancels.take(&ctx.task_id) {
+                turns.cancels.end(&ctx.task_id);
+                return Err(ExecutionError::Cancelled);
+            }
+            turns.active.insert(ctx.task_id.clone(), Arc::clone(&stop));
+        }
+        let result = self.start(ctx, stop, events);
         if let Ok(mut turns) = self.turns.lock() {
             turns.active.remove(&ctx.task_id);
             turns.cancels.end(&ctx.task_id);
@@ -589,14 +607,7 @@ impl Agent for CodexAppServer {
             return;
         };
         drop(turns);
-        let id = active.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "turn/interrupt",
-            "params": {"threadId": active.thread_id, "turnId": active.turn_id},
-        });
-        let _ = write_json_line(&active.input, &request);
+        active.cancel();
     }
 
     fn forget(&self, task_id: &str) {
@@ -628,16 +639,41 @@ pub(crate) fn valid_environment_key(key: &str) -> bool {
             .all(|byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
+// Bounds apply before JSON decoding and independently of the model's token
+// budget. Backpressure keeps at most two complete stdout frames queued.
+const MAX_RPC_LINE: u64 = 4 * 1024 * 1024;
+const MAX_ANSWER_BYTES: usize = 512 * 1024;
+const PIPE_QUEUE: usize = 2;
+const PIPE_POLL: Duration = Duration::from_millis(25);
+const INTERRUPT_GRACE: Duration = Duration::from_millis(500);
+
 struct AppServerSession {
-    /// The app-server leads its own process group (a job object on
-    /// Windows), so a kill also stops the commands it started.
-    child: Box<dyn ChildWrapper>,
-    input: Arc<Mutex<ChildStdin>>,
-    output: Receiver<Result<Value, ExecutionError>>,
+    process: Arc<RunningAppServer>,
+    input: SyncSender<Vec<u8>>,
+    output: Receiver<Result<Vec<u8>, ExecutionError>>,
     /// The end of the turn, set before the task folder and the process: the
     /// time they take counts toward the turn.
     deadline: Instant,
-    next_id: Arc<AtomicU64>,
+    stop: Arc<TurnStop>,
+    next_id: Cell<u64>,
+}
+
+/// Kill the process group (job object on Windows) and reap its leader,
+/// including when pipe setup fails after spawn.
+struct AppServerProcess {
+    child: Box<dyn ChildWrapper>,
+    _task_folder: Option<TaskFolder>,
+}
+
+struct RunningAppServer(Mutex<Option<AppServerProcess>>);
+
+impl RunningAppServer {
+    fn stop(&self) {
+        let mut process = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Hold the lock until the process is reaped, so concurrent session
+        // cleanup cannot return ahead of the watchdog.
+        drop(process.take());
+    }
 }
 
 impl AppServerSession {
@@ -646,6 +682,8 @@ impl AppServerSession {
         arguments: &[String],
         deadline: Instant,
         environment: &BTreeMap<String, String>,
+        stop: Arc<TurnStop>,
+        task_folder: Option<TaskFolder>,
     ) -> Result<Self, ExecutionError> {
         let mut command = CommandWrap::with_new(binary, |command| {
             command
@@ -660,28 +698,70 @@ impl AppServerSession {
         command.wrap(process_wrap::std::ProcessGroup::leader());
         #[cfg(windows)]
         command.wrap(process_wrap::std::JobObject);
-        let mut child = command.spawn().map_err(|_| ExecutionError::Unavailable)?;
-        let input = child.stdin().take().ok_or(ExecutionError::Unavailable)?;
-        let output = child.stdout().take().ok_or(ExecutionError::Unavailable)?;
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines() {
-                let message =
-                    line.map_err(|_| ExecutionError::Protocol).and_then(|line| {
-                        serde_json::from_str(&line)
-                            .map_err(|_| ExecutionError::Protocol)
-                    });
-                if sender.send(message).is_err() {
-                    return;
+        let mut process = AppServerProcess {
+            child: command.spawn().map_err(|_| ExecutionError::Unavailable)?,
+            _task_folder: task_folder,
+        };
+        let mut input =
+            process.child.stdin().take().ok_or(ExecutionError::Unavailable)?;
+        let output =
+            process.child.stdout().take().ok_or(ExecutionError::Unavailable)?;
+        let (sender, receiver) = mpsc::sync_channel(PIPE_QUEUE);
+        let read_sender = sender.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let mut reader = BufReader::new(output);
+                let error = loop {
+                    match read_stdout_frame(&mut reader) {
+                        Ok(Some(line)) => {
+                            if read_sender.send(Ok(line)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => break ExecutionError::Unavailable,
+                        Err(error) => break error,
+                    }
+                };
+                let _ = read_sender.send(Err(error));
+            })
+            .map_err(|_| ExecutionError::Unavailable)?;
+        // A child that stops reading must not block request processing or
+        // cancellation. Only this writer thread does blocking pipe I/O.
+        let (write_sender, write_receiver) = mpsc::sync_channel::<Vec<u8>>(PIPE_QUEUE);
+        std::thread::Builder::new()
+            .spawn(move || {
+                for line in write_receiver {
+                    if input.write_all(&line).is_err() {
+                        let _ = sender.send(Err(ExecutionError::Unavailable));
+                        break;
+                    }
                 }
-            }
-        });
+            })
+            .map_err(|_| ExecutionError::Unavailable)?;
+        let process = Arc::new(RunningAppServer(Mutex::new(Some(process))));
+        stop.attach(&process);
         Ok(Self {
-            child,
-            input: Arc::new(Mutex::new(input)),
+            process,
+            input: write_sender,
             output: receiver,
             deadline,
-            next_id: Arc::new(AtomicU64::new(1)),
+            stop,
+            next_id: Cell::new(1),
+        })
+    }
+
+    const fn next_id(&self) -> u64 {
+        self.next_id.replace(self.next_id.get().wrapping_add(1))
+    }
+
+    fn send(&self, message: &Value) -> Result<(), ExecutionError> {
+        let line = json_line(message)?;
+        if !u64::try_from(line.len()).is_ok_and(|len| len <= MAX_RPC_LINE) {
+            return Err(ExecutionError::Limits);
+        }
+        self.input.try_send(line).map_err(|error| match error {
+            TrySendError::Full(_) => ExecutionError::Limits,
+            TrySendError::Disconnected(_) => ExecutionError::Unavailable,
         })
     }
 
@@ -694,12 +774,13 @@ impl AppServerSession {
         params: &Value,
         events: &mut dyn FnMut(ExecutionEvent),
     ) -> Result<Value, ExecutionError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.check_startup()?;
+        let id = self.next_id();
         let request =
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        write_json_line(&self.input, &request)?;
+        self.send(&request)?;
         loop {
-            let response = self.receive()?;
+            let response = self.receive(|| self.check_startup())?;
             if self.decline_approval(&response, events)?
                 || response.get("method").is_some()
                 || response.get("id") != Some(&Value::from(id))
@@ -719,15 +800,17 @@ impl AppServerSession {
         turn_id: &str,
         events: &mut dyn FnMut(ExecutionEvent),
     ) -> Result<String, ExecutionError> {
-        let mut text = String::new();
+        let mut text = Some(String::new());
         // Real Codex streams every agent message through the same delta
         // method, including progress commentary ("I will read the file.")
         // before the answer. Its completed items carry a `phase`, so the
         // final answer is kept apart; the deltas stay the fallback for a
         // server that sends no phase.
         let mut final_answer: Option<String> = None;
+        let mut stop_at = None;
         loop {
-            let notification = self.receive()?;
+            let notification =
+                self.receive(|| self.check_turn(thread_id, turn_id, &mut stop_at))?;
             if self.decline_approval(&notification, events)? {
                 continue;
             }
@@ -748,7 +831,13 @@ impl AppServerSession {
                         .get("delta")
                         .and_then(Value::as_str)
                         .ok_or(ExecutionError::Protocol)?;
-                    text.push_str(delta);
+                    if let Some(partial) = text.as_mut()
+                        && append_answer(partial, delta).is_err()
+                    {
+                        // Keep listening for a real final answer. An
+                        // oversized commentary fallback cannot be used.
+                        text = None;
+                    }
                     events(ExecutionEvent::Progress);
                 }
                 "item/completed"
@@ -758,13 +847,19 @@ impl AppServerSession {
                     if let Some(message) =
                         params.get("item").and_then(final_answer_text)
                     {
-                        final_answer.get_or_insert_with(String::new).push_str(message);
+                        append_answer(
+                            final_answer.get_or_insert_with(String::new),
+                            message,
+                        )?;
                     }
                 }
                 "turn/completed"
                     if params.pointer("/turn/id").and_then(Value::as_str)
                         == Some(turn_id) =>
                 {
+                    if self.is_cancelled() {
+                        return Err(ExecutionError::Cancelled);
+                    }
                     match params.pointer("/turn/status").and_then(Value::as_str) {
                         Some("completed") => {}
                         Some("interrupted") => return Err(ExecutionError::Cancelled),
@@ -774,12 +869,19 @@ impl AppServerSession {
                         .pointer("/turn/items")
                         .and_then(Value::as_array)
                         .map_or(&[][..], Vec::as_slice);
-                    let answer = match final_answer
-                        .or_else(|| joined(items, final_answer_text))
-                    {
-                        Some(answer) => answer,
-                        None if !text.is_empty() => text,
-                        None => joined(items, agent_message_text).unwrap_or_default(),
+                    let final_answer = match final_answer {
+                        Some(answer) => Some(answer),
+                        None => joined(items, final_answer_text)?,
+                    };
+                    let answer = if let Some(answer) = final_answer {
+                        answer
+                    } else {
+                        let text = text.ok_or(ExecutionError::Limits)?;
+                        if text.is_empty() {
+                            joined(items, agent_message_text)?.unwrap_or_default()
+                        } else {
+                            text
+                        }
                     };
                     events(ExecutionEvent::Completed);
                     return Ok(answer);
@@ -789,16 +891,73 @@ impl AppServerSession {
         }
     }
 
-    fn receive(&self) -> Result<Value, ExecutionError> {
-        let remaining = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(ExecutionError::Timeout)?;
-        match self.output.recv_timeout(remaining) {
-            Ok(message) => message,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(ExecutionError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(ExecutionError::Unavailable)
+    fn is_cancelled(&self) -> bool {
+        self.stop.requested()
+    }
+
+    fn check_startup(&self) -> Result<(), ExecutionError> {
+        if self.is_cancelled() {
+            Err(ExecutionError::Cancelled)
+        } else if Instant::now() >= self.deadline {
+            Err(ExecutionError::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        stop_at: &mut Option<Instant>,
+    ) -> Result<(), ExecutionError> {
+        if !self.is_cancelled() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if let Some(stop_at) = *stop_at {
+            return if now < stop_at { Ok(()) } else { Err(ExecutionError::Cancelled) };
+        }
+        *stop_at = now.checked_add(INTERRUPT_GRACE);
+        // A full or closed input pipe cannot delay the required stop.
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": self.next_id(),
+            "method": "turn/interrupt",
+            "params": {"threadId": thread_id, "turnId": turn_id},
+        }))
+        .map_err(|_| ExecutionError::Cancelled)
+    }
+
+    fn receive(
+        &self,
+        mut check: impl FnMut() -> Result<(), ExecutionError>,
+    ) -> Result<Value, ExecutionError> {
+        loop {
+            check()?;
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(if self.is_cancelled() {
+                    ExecutionError::Cancelled
+                } else {
+                    ExecutionError::Timeout
+                });
+            }
+            match self.output.recv_timeout(remaining.min(PIPE_POLL)) {
+                Ok(Ok(line)) => {
+                    return serde_json::from_slice(&line)
+                        .map_err(|_| ExecutionError::Protocol);
+                }
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected)
+                    if self.is_cancelled() =>
+                {
+                    return Err(ExecutionError::Cancelled);
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ExecutionError::Unavailable);
+                }
             }
         }
     }
@@ -831,11 +990,22 @@ impl AppServerSession {
             "mcpServer/elicitation/request" => json!({"action": "decline"}),
             _ => json!({"decision": "decline"}),
         };
-        write_json_line(
-            &self.input,
-            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        )
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
     }
+}
+
+fn read_stdout_frame(
+    reader: &mut impl BufRead,
+) -> Result<Option<Vec<u8>>, ExecutionError> {
+    let mut line = Vec::new();
+    let length = reader
+        .take(MAX_RPC_LINE.saturating_add(1))
+        .read_until(b'\n', &mut line)
+        .map_err(|_| ExecutionError::Protocol)?;
+    if !u64::try_from(length).is_ok_and(|len| len <= MAX_RPC_LINE) {
+        return Err(ExecutionError::Limits);
+    }
+    Ok((length != 0).then_some(line))
 }
 
 fn agent_message_text(item: &Value) -> Option<&str> {
@@ -855,10 +1025,20 @@ fn final_answer_text(item: &Value) -> Option<&str> {
 fn joined<'a>(
     items: &'a [Value],
     text_of: impl Fn(&'a Value) -> Option<&'a str>,
-) -> Option<String> {
-    let mut texts = items.iter().filter_map(text_of).peekable();
-    texts.peek()?;
-    Some(texts.collect())
+) -> Result<Option<String>, ExecutionError> {
+    let mut answer = None;
+    for text in items.iter().filter_map(text_of) {
+        append_answer(answer.get_or_insert_with(String::new), text)?;
+    }
+    Ok(answer)
+}
+
+fn append_answer(answer: &mut String, text: &str) -> Result<(), ExecutionError> {
+    if answer.len().saturating_add(text.len()) > MAX_ANSWER_BYTES {
+        return Err(ExecutionError::Limits);
+    }
+    answer.push_str(text);
+    Ok(())
 }
 
 fn approval_request(message: &Value) -> bool {
@@ -874,6 +1054,12 @@ fn approval_request(message: &Value) -> bool {
 }
 
 impl Drop for AppServerSession {
+    fn drop(&mut self) {
+        self.process.stop();
+    }
+}
+
+impl Drop for AppServerProcess {
     fn drop(&mut self) {
         // Separate calls: `kill` skips the wait when the group has already
         // exited, and that would leave the leader unreaped.
@@ -914,7 +1100,7 @@ mod tests {
     use std::{
         collections::BTreeMap,
         path::{Path, PathBuf},
-        sync::mpsc,
+        sync::{Arc, mpsc},
         time::{Duration, Instant},
     };
 
@@ -924,6 +1110,38 @@ mod tests {
         std::env::var("PATH")
             .map(|path| BTreeMap::from([("PATH".to_owned(), path)]))
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn stdout_frames_keep_their_own_byte_limit() {
+        let cap = usize::try_from(super::MAX_RPC_LINE).expect("line limit must fit");
+        let mut lines = vec![b' '; cap.saturating_sub(1)];
+        lines.extend_from_slice(b"\n{}\n");
+        let mut reader = std::io::Cursor::new(lines);
+        assert_eq!(
+            super::read_stdout_frame(&mut reader)
+                .expect("first frame")
+                .expect("line")
+                .len(),
+            cap
+        );
+        assert_eq!(super::read_stdout_frame(&mut reader), Ok(Some(b"{}\n".to_vec())));
+
+        let mut oversized = std::io::Cursor::new(vec![b' '; cap.saturating_add(1)]);
+        assert_eq!(
+            super::read_stdout_frame(&mut oversized),
+            Err(ExecutionError::Limits)
+        );
+    }
+
+    #[test]
+    fn answer_fragments_share_one_utf8_byte_limit() {
+        let mut answer = String::new();
+        let part = "é".repeat(super::MAX_ANSWER_BYTES / 4);
+        super::append_answer(&mut answer, &part).expect("first part must fit");
+        super::append_answer(&mut answer, &part).expect("next part must fit");
+        assert_eq!(super::append_answer(&mut answer, "a"), Err(ExecutionError::Limits));
+        assert_eq!(answer.len(), super::MAX_ANSWER_BYTES);
     }
     #[test]
     #[cfg(unix)]
@@ -1180,6 +1398,8 @@ done
             ],
             deadline,
             &BTreeMap::new(),
+            Arc::default(),
+            None,
         )
         .expect("session must start");
         assert_eq!(
@@ -1233,6 +1453,17 @@ done
     #[test]
     #[cfg(unix)]
     fn dropping_a_session_stops_the_commands_the_app_server_started() {
+        stop_session_commands(false);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancellation_cleans_up_even_when_the_session_cannot_handle_it() {
+        stop_session_commands(true);
+    }
+
+    #[cfg(unix)]
+    fn stop_session_commands(cancel: bool) {
         use std::{
             process::{Command, Stdio},
             time::Instant,
@@ -1248,20 +1479,27 @@ done
 
         let directory = tempfile::tempdir().expect("directory must create");
         let pid_file = directory.path().join("grandchild.pid");
+        let task_folder = TaskFolder::create(directory.path(), "task")
+            .expect("task folder must create");
+        let task_path = task_folder.0.clone();
         // Like a sandboxed command: a grandchild of the node that outlives
         // nothing but the app-server's own process group.
         let script = format!(
             "sleep 60 & echo $! > '{}'; while IFS= read -r line; do :; done",
             pid_file.display()
         );
+        let stop = Arc::new(super::TurnStop::default());
         let session = super::AppServerSession::spawn(
             std::path::Path::new("sh"),
             &["-c".to_owned(), script],
-            Instant::now() + Duration::from_secs(5),
+            Instant::now().checked_add(Duration::from_secs(5)).expect("deadline"),
             &test_path(),
+            Arc::clone(&stop),
+            Some(task_folder),
         )
         .expect("session must start");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline =
+            Instant::now().checked_add(Duration::from_secs(5)).expect("deadline");
         let pid = loop {
             if let Ok(pid) = std::fs::read_to_string(&pid_file)
                 && pid.ends_with('\n')
@@ -1272,10 +1510,17 @@ done
             std::thread::sleep(Duration::from_millis(10));
         };
         assert!(alive(&pid));
-        drop(session);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while alive(&pid) {
-            assert!(Instant::now() < deadline, "grandchild must stop with the session");
+        let _still_open = if cancel {
+            stop.cancel();
+            Some(session)
+        } else {
+            drop(session);
+            None
+        };
+        let deadline =
+            Instant::now().checked_add(Duration::from_secs(5)).expect("deadline");
+        while alive(&pid) || task_path.exists() {
+            assert!(Instant::now() < deadline, "session cleanup must finish");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1283,11 +1528,29 @@ done
     #[test]
     #[cfg(unix)]
     fn app_server_interrupts_an_active_turn() {
+        cancel_active_turn(true);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn app_server_stops_an_active_turn_that_does_not_finish_after_interrupt() {
+        cancel_active_turn(false);
+    }
+
+    #[cfg(unix)]
+    fn cancel_active_turn(cooperative: bool) {
         let directory = tempfile::tempdir().expect("directory must create");
+        let interrupted = directory.path().join("interrupted");
         let limits = CodexLimits {
             sandbox: CodexSandbox::WorkspaceWrite,
             allow_network: false,
-            environment: BTreeMap::new(),
+            environment: BTreeMap::from([
+                (
+                    "COOPERATIVE".to_owned(),
+                    if cooperative { "yes" } else { "no" }.to_owned(),
+                ),
+                ("INTERRUPTED".to_owned(), interrupted.display().to_string()),
+            ]),
         };
         let script = r#"
 while IFS= read -r request; do
@@ -1300,8 +1563,11 @@ while IFS= read -r request; do
       IFS= read -r interrupt
       case "$interrupt" in
         *'"method":"turn/interrupt"'*'"threadId":"thread"'*'"turnId":"turn"'*)
+          : > "$INTERRUPTED"
           printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{}}'
-          printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"interrupted","items":[]}}}'
+          if [ "$COOPERATIVE" = yes ]; then
+            printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"interrupted","items":[]}}}'
+          fi
           ;;
         *)
           printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[]}}}'
@@ -1318,25 +1584,32 @@ done
         )
         .expect("limits must be valid");
         let mut running = server.clone();
+        let workspace = directory.path().to_path_buf();
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let (done_sender, done_receiver) = mpsc::sync_channel(1);
         let turn = std::thread::spawn(move || {
-            running.start_turn_with_events(
-                &turn_ctx(directory.path(), "task", "review", "untrusted", 30),
+            let result = running.start_turn_with_events(
+                &turn_ctx(&workspace, "task", "review", "untrusted", 30),
                 &mut |event| {
                     if event == ExecutionEvent::Progress {
                         let _ = ready_sender.send(());
                     }
                 },
-            )
+            );
+            done_sender.send(result).expect("result must send");
         });
         ready_receiver
             .recv_timeout(Duration::from_secs(1))
             .expect("turn must become active");
         server.cancel("task");
         assert_eq!(
-            turn.join().expect("turn thread must join"),
+            done_receiver
+                .recv_timeout(Duration::from_secs(3))
+                .expect("cancel must stop the turn"),
             Err(ExecutionError::Cancelled)
         );
+        turn.join().expect("turn thread must join");
+        assert!(interrupted.exists(), "Codex must get the cooperative interrupt");
     }
 
     #[test]
@@ -1451,7 +1724,7 @@ while IFS= read -r request; do
     *'"id":1'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}' ;;
     *'"id":2'*)
       touch '{starting}'
-      sleep 0.5
+      sleep 10
       printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thread"}}}}}}' ;;
     *'"id":3'*)
       touch '{turned}'
@@ -1472,19 +1745,31 @@ done
         .expect("limits must be valid");
         let mut running = server.clone();
         let workspace = directory.path().to_path_buf();
+        let (done_sender, done_receiver) = mpsc::sync_channel(1);
         let turn = std::thread::spawn(move || {
-            running.start_turn(&turn_ctx(&workspace, "task", "review", "untrusted", 30))
+            let result = running.start_turn(&turn_ctx(
+                &workspace,
+                "task",
+                "review",
+                "untrusted",
+                30,
+            ));
+            done_sender.send(result).expect("result must send");
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline =
+            Instant::now().checked_add(Duration::from_secs(5)).expect("deadline");
         while !starting.exists() {
             assert!(Instant::now() < deadline, "the thread must start");
             std::thread::sleep(Duration::from_millis(5));
         }
         server.cancel("task");
         assert_eq!(
-            turn.join().expect("turn thread must join"),
+            done_receiver
+                .recv_timeout(Duration::from_secs(3))
+                .expect("cancel must stop startup"),
             Err(ExecutionError::Cancelled)
         );
+        turn.join().expect("turn thread must join");
         assert!(!turned.exists(), "a cancelled turn must not start");
     }
 
@@ -1768,6 +2053,8 @@ done
             &arguments,
             Instant::now() + Duration::from_secs(60),
             &environment,
+            Arc::default(),
+            None,
         )
         .expect("app server must start");
         session

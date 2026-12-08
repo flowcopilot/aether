@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 /// Why a 32-byte key file could not be loaded or created. Each caller maps
@@ -26,31 +26,29 @@ pub fn load_or_create(
     path: &Path,
     mut generate: impl FnMut() -> io::Result<[u8; 32]>,
 ) -> Result<[u8; 32], KeyFileError> {
-    for _ in 0..2 {
-        match open_existing(path) {
-            Ok(file) => return read_key(file),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let key = generate().map_err(|_| KeyFileError::Io)?;
-                match create_owner_only(path) {
-                    Ok(mut file) => {
-                        file.write_all(&key).map_err(|_| KeyFileError::Io)?;
-                        file.sync_all().map_err(|_| KeyFileError::Io)?;
-                        return Ok(key);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(_) => return Err(KeyFileError::Io),
-                }
-            }
-            Err(_) => return Err(KeyFileError::Unreadable),
-        }
+    match open_existing(path) {
+        Ok(file) => return read_key(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(KeyFileError::Unreadable),
     }
-    Err(KeyFileError::Unreadable)
+    let key = generate().map_err(|_| KeyFileError::Io)?;
+    let temporary = stage(path, &key).map_err(|_| KeyFileError::Io)?;
+    match temporary.persist_noclobber(path) {
+        Ok(_) => Ok(key),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            read_key(open_existing(path).map_err(|_| KeyFileError::Unreadable)?)
+        }
+        Err(_) => Err(KeyFileError::Io),
+    }
 }
 
 fn read_key(mut file: fs::File) -> Result<[u8; 32], KeyFileError> {
     set_owner_only(&file).map_err(|_| KeyFileError::Io)?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|_| KeyFileError::Io)?;
+    Read::by_ref(&mut file)
+        .take(33)
+        .read_to_end(&mut bytes)
+        .map_err(|_| KeyFileError::Io)?;
     bytes.try_into().map_err(|_| KeyFileError::WrongSize)
 }
 
@@ -83,25 +81,17 @@ fn set_owner_only(_file: &fs::File) -> io::Result<()> {
 /// `0600`, which is then renamed over `path`. A write followed by `chmod`
 /// would leave the key readable under the umask until the `chmod`.
 pub fn write_owner_only(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = temporary_path(path)?;
-    match fs::remove_file(&temporary) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let mut file = create_owner_only(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)
+    stage(path, bytes)?.persist(path).map(drop).map_err(|error| error.error)
 }
 
-fn temporary_path(path: &Path) -> io::Result<PathBuf> {
-    let mut name = path
-        .file_name()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
-        .to_os_string();
-    name.push(".tmp");
-    Ok(path.with_file_name(name))
+fn stage(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+    let directory =
+        path.parent().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    set_owner_only(file.as_file())?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    Ok(file)
 }
 
 /// Loads the DER certificate `cert_name` and the PKCS#8 DER key `key_name`
@@ -117,33 +107,67 @@ pub fn self_signed_cert(
     fs::create_dir_all(dir)?;
     let certificate_path = dir.join(cert_name);
     let key_path = dir.join(key_name);
-    if certificate_path.exists() && key_path.exists() {
-        return Ok((fs::read(certificate_path)?, fs::read(key_path)?));
+    // Keep a permanent lock inode for every certificate pair. A second
+    // process must not observe a pair halfway through creation.
+    let lock_path = dir.join(format!(".{key_name}.lock"));
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    let lock = options.open(lock_path)?;
+    lock.lock()?;
+    let key = match open_existing(&key_path) {
+        Ok(mut file) => {
+            set_owner_only(&file)?;
+            let mut key = Vec::new();
+            file.read_to_end(&mut key)?;
+            match open_existing(&certificate_path) {
+                Ok(mut file) => {
+                    let mut certificate = Vec::new();
+                    file.read_to_end(&mut certificate)?;
+                    return Ok((certificate, key));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            if let Ok(key) = rcgen::KeyPair::try_from(key.as_slice()) {
+                key
+            } else {
+                let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
+                write_owner_only(&key_path, &key.serialize_der())?;
+                key
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::remove_file(&certificate_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
+            write_owner_only(&key_path, &key.serialize_der())?;
+            key
+        }
+        Err(error) => return Err(error),
+    };
     let params = rcgen::CertificateParams::new(
         sans.iter().map(|&san| san.to_owned()).collect::<Vec<_>>(),
     )
     .map_err(io::Error::other)?;
-    let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
     let certificate = params.self_signed(&key).map_err(io::Error::other)?;
     let certificate_bytes = certificate.der().to_vec();
-    let key_bytes = key.serialize_der();
-    fs::write(&certificate_path, &certificate_bytes)?;
-    write_owner_only(&key_path, &key_bytes)?;
-    Ok((certificate_bytes, key_bytes))
-}
-
-/// `create_new` also refuses a symbolic link at `path`.
-#[cfg(unix)]
-fn create_owner_only(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
-}
-
-#[cfg(not(unix))]
-fn create_owner_only(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new().write(true).create_new(true).open(path)
+    // The certificate is public. Replacing it by rename does not follow links.
+    let file = stage(&certificate_path, &certificate_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    file.persist(&certificate_path).map_err(|error| error.error)?;
+    Ok((certificate_bytes, key.serialize_der()))
 }
 
 #[cfg(test)]
@@ -172,6 +196,27 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_creators_read_the_same_complete_key() {
+        let directory = tempfile::tempdir().expect("directory must create");
+        let path = directory.path().join("key");
+        let ready = std::sync::Barrier::new(2);
+        let create = |value| {
+            load_or_create(&path, || {
+                ready.wait();
+                Ok([value; 32])
+            })
+            .expect("key must load")
+        };
+        let (one, two) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| create(1));
+            let two = scope.spawn(|| create(2));
+            (one.join().expect("first creator"), two.join().expect("second creator"))
+        });
+        assert_eq!(one, two);
+        assert_eq!(fs::read(path).expect("key must exist"), one);
+    }
+
+    #[test]
     fn refuses_a_key_of_the_wrong_size() {
         let directory = tempfile::tempdir().expect("directory must create");
         let path = directory.path().join("key");
@@ -194,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn replaces_a_readable_key_and_a_stale_temporary_file() {
+    fn replaces_a_readable_key_without_using_a_fixed_temporary_file() {
         let directory = tempfile::tempdir().expect("directory must create");
         let path = directory.path().join("key.der");
         fs::write(&path, b"old").expect("old key must write");
@@ -211,6 +256,9 @@ mod tests {
         assert_eq!(fs::read(&path).expect("key must read"), b"new");
         #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
-        assert!(!directory.path().join("key.der.tmp").exists());
+        assert_eq!(
+            fs::read(directory.path().join("key.der.tmp")).expect("unrelated file"),
+            b"stale"
+        );
     }
 }

@@ -24,7 +24,7 @@ use topcoat::{
         Slot,
         content::sse::{Event, KeepAlive, Sse, last_event_id},
         error::{bad_request, forbidden, internal_server_error},
-        header, layer, layout, page,
+        header, layer, layout, page, parse_query_params,
         request::headers,
         response::IntoResponse as TopcoatIntoResponse,
         route,
@@ -116,40 +116,68 @@ struct AdminPort(u16);
 #[derive(Clone, Copy)]
 struct Managed(bool);
 
-/// The single admin session this process trusts, recorded the way
-/// topcoat's session docs ask: topcoat carries the token, the application
-/// owns the record. This admin UI has no login step and no user account —
-/// whichever browser first loads the page is trusted, so there is exactly
-/// one slot rather than a table keyed by token hash.
+/// The one session authorized with the node owner's private link. An
+/// unrelated browser cannot create a session or displace an active one.
 struct AdminSession {
     hash: TokenHash,
     expires_at: SystemTime,
 }
 
-struct AdminSessionSlot(Mutex<Option<AdminSession>>);
+struct AdminSessionSlot {
+    active: Mutex<Option<AdminSession>>,
+    bootstrap: blake3::Hash,
+    opening: tokio::sync::Mutex<()>,
+    activity_connections: Arc<tokio::sync::Semaphore>,
+}
 
 impl AdminSessionSlot {
-    const fn new() -> Self {
-        Self(Mutex::new(None))
+    fn new(secret: &str) -> Self {
+        Self {
+            active: Mutex::new(None),
+            bootstrap: blake3::hash(secret.as_bytes()),
+            opening: tokio::sync::Mutex::new(()),
+            activity_connections: Arc::new(tokio::sync::Semaphore::new(8)),
+        }
+    }
+
+    fn remaining(&self, hash: &TokenHash) -> Option<Duration> {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let expires_at =
+            active.as_ref().filter(|session| &session.hash == hash)?.expires_at;
+        drop(active);
+        expires_at.duration_since(SystemTime::now()).ok()
     }
 
     fn valid(&self, hash: &TokenHash) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(
-            |session| &session.hash == hash && session.expires_at > SystemTime::now(),
-        )
+        self.remaining(hash).is_some_and(|remaining| !remaining.is_zero())
     }
 
-    fn store(&self, session: session::Session) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(AdminSession {
+    fn occupied(&self) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|session| session.expires_at > SystemTime::now())
+    }
+
+    fn open(&self, session: session::Session) -> TopcoatResult<()> {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if active.as_ref().is_some_and(|session| session.expires_at > SystemTime::now())
+        {
+            return Err(forbidden().into());
+        }
+        *active = Some(AdminSession {
             hash: session.token_hash,
             expires_at: session.expires_at,
         });
+        drop(active);
+        Ok(())
     }
 
     #[cfg(test)]
     fn expire(&self) {
         if let Some(session) =
-            self.0.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
+            self.active.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
         {
             session.expires_at = SystemTime::now()
                 .checked_sub(Duration::from_secs(1))
@@ -161,46 +189,54 @@ impl AdminSessionSlot {
 /// Maps a one-time opaque token to the real (possibly sensitive) pending
 /// change id, so the rendered page never carries the real id — see
 /// `pending_changes_show_no_secret_value`. Rebuilt on every home-page render.
-struct AdminConfirmations(Mutex<BTreeMap<String, String>>);
+struct AdminConfirmations(Mutex<ConfirmationEntries>);
+
+struct ConfirmationEntries {
+    tokens: BTreeMap<String, String>,
+    generation: u64,
+}
 
 impl AdminConfirmations {
     const fn new() -> Self {
-        Self(Mutex::new(BTreeMap::new()))
+        Self(Mutex::new(ConfirmationEntries { tokens: BTreeMap::new(), generation: 0 }))
     }
 
     fn reset(
         &self,
         pending: Vec<crate::admin::PendingChange>,
-    ) -> TopcoatResult<Vec<String>> {
+    ) -> TopcoatResult<Vec<(String, Option<String>)>> {
         let mut confirmations = BTreeMap::new();
         let mut tokens = Vec::with_capacity(pending.len());
         for change in pending {
             let token = confirmation_token()?;
             confirmations.insert(token.clone(), change.id);
-            tokens.push(token);
+            tokens.push((token, change.detail));
         }
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = confirmations;
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        current.tokens = confirmations;
+        current.generation = current.generation.saturating_add(1);
+        drop(current);
         Ok(tokens)
     }
 
-    /// Runs `confirm` on the change behind `token`, and uses the token up
-    /// only when it succeeds: a confirm that fails leaves the change pending,
-    /// so the same button can try again. `None` when the token is unknown.
-    /// The map stays locked meanwhile, so two posts of one token cannot both
-    /// confirm.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the lock spans the confirm on purpose"
-    )]
+    /// Takes the token before applying the change so it cannot confirm
+    /// twice. A failed operation may retry with it unless the page has
+    /// since issued fresh tokens.
     fn confirm<E>(
         &self,
         token: &str,
         confirm: impl FnOnce(&str) -> Result<(), E>,
     ) -> Option<Result<(), E>> {
-        let mut confirmations = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let result = confirm(confirmations.get(token)?);
-        if result.is_ok() {
-            confirmations.remove(token);
+        let (id, generation) = {
+            let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            (current.tokens.remove(token)?, current.generation)
+        };
+        let result = confirm(&id);
+        if result.is_err() {
+            let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if current.generation == generation {
+                current.tokens.insert(token.to_owned(), id);
+            }
         }
         Some(result)
     }
@@ -277,22 +313,32 @@ fn administration(cx: &Cx) -> MutexGuard<'_, crate::admin::Administration> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Establishes (or slides the expiry of) the one admin session this process
-/// trusts. There is no login form: whichever browser first loads the page
-/// is the operator.
-async fn ensure_admin_session(cx: &Cx) -> TopcoatResult<()> {
+/// Exchanges the private owner link for a browser cookie, then leaves the
+/// credential out of the browser location. The PACT and MCP links never
+/// carry this credential.
+#[derive(serde::Deserialize)]
+struct SessionQuery {
+    token: String,
+}
+
+#[route(GET "/session")]
+async fn start_admin_session(cx: &Cx) -> TopcoatResult<impl TopcoatIntoResponse> {
     let sessions = app_context::<Arc<AdminSessionSlot>>(cx);
-    if let Some(hash) = session::token_hash(cx).await?
-        && sessions.valid(&hash)
-    {
-        if let Some(session) = session::refresh(cx).await? {
-            sessions.store(session);
+    if require_admin_session(cx).await.is_err() {
+        let query: SessionQuery = parse_query_params(cx).map_err(|_| forbidden())?;
+        if sessions.bootstrap != blake3::hash(query.token.as_bytes()) {
+            return Err(forbidden().into());
         }
-        return Ok(());
+        let _opening = sessions.opening.lock().await;
+        if sessions.occupied() {
+            return Err(forbidden().into());
+        }
+        sessions.open(session::start(cx).await?)?;
     }
-    let session = session::start(cx).await?;
-    sessions.store(session);
-    Ok(())
+    Ok((
+        axum::http::StatusCode::SEE_OTHER,
+        [(header::LOCATION, HeaderValue::from_static("/"))],
+    ))
 }
 
 #[layout("/")]
@@ -393,13 +439,28 @@ impl ActivityCursor {
 async fn events(
     cx: &Cx,
 ) -> TopcoatResult<Sse<impl Stream<Item = TopcoatResult<Event>> + use<>>> {
+    let hash = session::token_hash(cx).await?.ok_or_else(forbidden)?;
+    let sessions = app_context::<Arc<AdminSessionSlot>>(cx);
+    let remaining = sessions.remaining(&hash).ok_or_else(forbidden)?;
     let cursor = last_event_id(cx).and_then(ActivityCursor::parse).unwrap_or_default();
     let feed =
         ActivityFeed::new(app_context::<SharedAdministration>(cx).clone(), cursor);
     let events = stream::once(async move {
         Ok(Event::new().event("ready").data("{\"state\":\"ready\"}"))
     })
-    .chain(stream::unfold(feed, ActivityFeed::next));
+    .chain(stream::unfold(
+        (
+            feed,
+            Arc::clone(&sessions.activity_connections)
+                .try_acquire_owned()
+                .map_err(|_| forbidden())?,
+        ),
+        |(feed, permit)| async move {
+            let (event, feed) = feed.next().await?;
+            Some((event, (feed, permit)))
+        },
+    ))
+    .take_until(tokio::time::sleep(remaining));
     Ok(Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
@@ -723,16 +784,31 @@ impl Page {
 
 struct Pact(Option<Arc<crate::pact::consent::PactConsent>>);
 
+#[cfg(test)]
 fn build_admin_ui(
     administration: SharedAdministration,
     options: UiOptions,
     port: u16,
 ) -> AdminUi {
+    build_admin_ui_with_session(
+        administration,
+        options,
+        port,
+        test_support::SESSION_TOKEN,
+    )
+}
+
+fn build_admin_ui_with_session(
+    administration: SharedAdministration,
+    options: UiOptions,
+    port: u16,
+    secret: &str,
+) -> AdminUi {
     let UiOptions { managed, page, pact } = options;
     if let Some(pact) = &pact {
         pact.link.set(format!("https://127.0.0.1:{port}"));
     }
-    let sessions = Arc::new(AdminSessionSlot::new());
+    let sessions = Arc::new(AdminSessionSlot::new(secret));
     // Browsers share cookies across ports, so a host and a caller page on
     // one machine would overwrite each other's session under one name.
     let token_store =
@@ -782,6 +858,7 @@ fn build_admin_ui(
         .route(hub::presence)
         .page(pact::consent_page)
         .page(pact::consent_decision)
+        .route(start_admin_session)
         .route(events)
         .route(admin_javascript)
         .route(stylesheet)
@@ -825,11 +902,15 @@ pub async fn serve_tls_with_scope_and_handle(
         axum_server::tls_rustls::RustlsConfig::from_config(tls_config(data_dir)?);
     // The event comes after `build_admin_ui`, which gives the PACT gateway
     // the consent page link.
-    let admin_ui = build_admin_ui(administration, options, actual_port);
+    let secret = confirmation_token()
+        .map_err(|_| io::Error::other("cannot create admin session credential"))?;
+    let admin_ui =
+        build_admin_ui_with_session(administration, options, actual_port, &secret);
     let page_url = format!("https://127.0.0.1:{actual_port}/");
     // The MCP server reads this file to link the owner to a pending
     // confirmation. Without it, MCP clients get the text result only.
     let data = crate::data_dir::DataDir::new(data_dir);
+    data.write_admin_session_url(&format!("{page_url}session?token={secret}"))?;
     if let Err(error) = data.write_admin_page_url(&page_url) {
         eprintln!("the admin page URL file could not be written: {error}");
     }
@@ -838,6 +919,7 @@ pub async fn serve_tls_with_scope_and_handle(
         serde_json::json!({
             "event": "admin_listening",
             "url": page_url,
+            "sessionFile": data.admin_session_url_file(),
         })
     );
     let app = router(UiState { service: ui_service(admin_ui.router) });
@@ -845,6 +927,7 @@ pub async fn serve_tls_with_scope_and_handle(
     // A stopped page must not get new links. A crash leaves the file: the
     // link then fails to load, which tells the owner to start the node.
     let _ = std::fs::remove_file(data.admin_page_url_file());
+    let _ = std::fs::remove_file(data.admin_session_url_file());
     served
 }
 
@@ -890,7 +973,7 @@ mod tests {
     use super::{
         UiOptions, build_admin_ui,
         test_support::{
-            PORT, admin_ui_with_directory_applier, app, get, host_ui, post,
+            PORT, admin_ui_with_directory_applier, app, get, host_ui, post, session,
             session_cookie_pair, test_host_page,
         },
         tls_config,
@@ -1093,10 +1176,13 @@ mod tests {
             .expect("database must open")
             .execute("DROP TABLE audit_records", [])
             .expect("audit records must drop");
-        let response = app(admin_ui)
+        let application = app(admin_ui);
+        let cookie = session(&application).await;
+        let response = application
             .oneshot(
                 Request::builder()
                     .uri("/events")
+                    .header("cookie", cookie)
                     .header("host", format!("127.0.0.1:{PORT}"))
                     .body(axum::body::Body::empty())
                     .expect("request must build"),
@@ -1145,6 +1231,26 @@ mod tests {
             0
         );
         tls_config(directory).expect("TLS configuration must reload");
+    }
+
+    #[tokio::test]
+    async fn the_activity_feed_only_accepts_the_owner_session() {
+        use super::test_support::get_raw;
+        let (_directory, admin_ui, _) = admin_ui_with_directory_applier();
+        let application = app(admin_ui);
+        let owner = session(&application).await;
+        assert_eq!(
+            get_raw(application.clone(), "/events").await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            get_raw(application.clone(), "/").await.status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            super::test_support::get_with(application, "/", &owner).await.status,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
@@ -1268,11 +1374,13 @@ mod tests {
     async fn router_serves_concurrent_requests() {
         let (_directory, admin_ui, _administration) = admin_ui_with_directory_applier();
         let application = app(admin_ui);
-        let page = |application: axum::Router| async move {
+        let cookie = session(&application).await;
+        let page = |application: axum::Router, cookie: String| async move {
             application
                 .oneshot(
                     Request::builder()
                         .uri("/")
+                        .header("cookie", cookie)
                         .header("host", format!("127.0.0.1:{PORT}"))
                         .body(axum::body::Body::empty())
                         .expect("request must build"),
@@ -1280,8 +1388,10 @@ mod tests {
                 .await
                 .expect("router must respond")
         };
-        let (first, second) =
-            tokio::join!(page(application.clone()), page(application));
+        let (first, second) = tokio::join!(
+            page(application.clone(), cookie.clone()),
+            page(application, cookie)
+        );
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(second.status(), StatusCode::OK);
     }
@@ -1290,10 +1400,13 @@ mod tests {
     async fn router_streams_auditable_events_with_security_headers() {
         let (_directory, admin_ui, administration) = admin_ui_with_directory_applier();
         add_pending(&administration, "directory", "https://directory.test");
-        let response = app(admin_ui)
+        let application = app(admin_ui);
+        let cookie = session(&application).await;
+        let response = application
             .oneshot(
                 Request::builder()
                     .uri("/events")
+                    .header("cookie", cookie)
                     .header("host", format!("127.0.0.1:{PORT}"))
                     .body(axum::body::Body::empty())
                     .expect("request must build"),
@@ -1332,10 +1445,13 @@ mod tests {
         let (_directory, admin_ui, administration) = admin_ui_with_directory_applier();
         add_pending(&administration, "first", "https://directory.test");
         add_pending(&administration, "second", "https://directory.test");
-        let response = app(admin_ui)
+        let application = app(admin_ui);
+        let cookie = session(&application).await;
+        let response = application
             .oneshot(
                 Request::builder()
                     .uri("/events")
+                    .header("cookie", cookie)
                     .header("host", format!("127.0.0.1:{PORT}"))
                     .header("last-event-id", "1:0")
                     .body(axum::body::Body::empty())
@@ -1360,10 +1476,13 @@ mod tests {
     #[tokio::test]
     async fn router_streams_a_new_audit_event_before_the_fallback_time() {
         let (_directory, admin_ui, administration) = admin_ui_with_directory_applier();
-        let response = app(admin_ui)
+        let application = app(admin_ui);
+        let cookie = session(&application).await;
+        let response = application
             .oneshot(
                 Request::builder()
                     .uri("/events")
+                    .header("cookie", cookie)
                     .header("host", format!("127.0.0.1:{PORT}"))
                     .body(axum::body::Body::empty())
                     .expect("request must build"),
@@ -1418,10 +1537,13 @@ mod tests {
             .expect("task must admit");
         let admin_ui =
             build_admin_ui(shared_with_store(store), UiOptions::default(), PORT);
-        let response = app(admin_ui)
+        let application = app(admin_ui);
+        let cookie = session(&application).await;
+        let response = application
             .oneshot(
                 Request::builder()
                     .uri("/events")
+                    .header("cookie", cookie)
                     .header("host", format!("127.0.0.1:{PORT}"))
                     .body(axum::body::Body::empty())
                     .expect("request must build"),

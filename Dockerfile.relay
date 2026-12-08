@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.98 AS build
+FROM rust:1.98-trixie AS build
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates openssl \
@@ -11,11 +11,13 @@ RUN mkdir /build && tar -xzf /tmp/iroh-relay.crate -C /build
 COPY security/iroh-relay.Cargo.lock /build/iroh-relay-1.1.0/Cargo.lock
 RUN cargo install --path /build/iroh-relay-1.1.0 --features server --locked
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates openssl \
+ && apt-get install -y --no-install-recommends ca-certificates openssl wget \
  && rm -rf /var/lib/apt/lists/*
 
+RUN useradd --system --uid 10001 --no-create-home relay
 COPY --from=build /usr/local/cargo/bin/iroh-relay /usr/local/bin/iroh-relay
+USER relay
 ENTRYPOINT ["iroh-relay"]

@@ -353,15 +353,24 @@ pub struct PolicySettings {
 /// A [`PolicyError`] when the store fails or the stored policy is invalid.
 pub fn policy_settings(data_dir: &Path) -> Result<Option<PolicySettings>, PolicyError> {
     let store = NodeStore::in_dir(data_dir).map_err(|_| PolicyError::Read)?;
-    Ok(stored(&store)?.as_ref().map(PolicyFile::settings))
+    policy_settings_in_store(&store)
 }
 
-/// The settings of the policy that `store` holds; `None` before the first
-/// start.
+/// The policy settings for the next node start, including saved overrides.
 pub(crate) fn policy_settings_in_store(
     store: &NodeStore,
 ) -> Result<Option<PolicySettings>, PolicyError> {
-    Ok(stored(store)?.as_ref().map(PolicyFile::settings))
+    let Some(policy) = stored(store)? else {
+        return Ok(None);
+    };
+    let mut settings = policy.settings();
+    let queue = stored_queue_limits(store, policy.queue)?;
+    settings.queue = QueuePolicyLimits {
+        global: queue.global,
+        per_peer: queue.per_peer,
+        running: stored_running_limit(store, policy.queue)?,
+    };
+    Ok(Some(settings))
 }
 
 /// Saves the common policy settings and keeps every other field of the
@@ -376,6 +385,14 @@ pub fn save_policy_settings_in_store(
     store: &NodeStore,
     settings: &PolicySettings,
 ) -> Result<(), PolicyError> {
+    let value = policy_with_settings(store, settings)?;
+    store.replace_policy(&value).map_err(|_| PolicyError::Read)
+}
+
+pub(crate) fn policy_with_settings(
+    store: &NodeStore,
+    settings: &PolicySettings,
+) -> Result<String, PolicyError> {
     validate_policy_settings(settings)?;
     let policy = stored(store)?.ok_or(PolicyError::Read)?;
     let policy = PolicyFile {
@@ -385,13 +402,7 @@ pub fn save_policy_settings_in_store(
         queue: settings.queue,
         ..policy
     };
-    keep(store, &serde_json::to_string(&policy).map_err(|_| PolicyError::Invalid)?)?;
-    for id in QueueLimitId::ALL {
-        store
-            .remove_applied_change(aether_store::ChangeKind::Limit, id.as_str())
-            .map_err(|_| PolicyError::Read)?;
-    }
-    Ok(())
+    serde_json::to_string(&policy).map_err(|_| PolicyError::Invalid)
 }
 
 pub fn save_policy_settings(
@@ -506,7 +517,7 @@ pub(crate) fn parse_scopes(
 
 fn parse_scope(file: ScopeFile) -> Result<Scope, PolicyError> {
     let kind = ScopeKind::parse(&file.kind).ok_or(PolicyError::Invalid)?;
-    if file.id.is_empty() {
+    if !crate::transport::valid_scope_id(&file.id) {
         return Err(PolicyError::Invalid);
     }
     Ok(Scope { id: ScopeId::new(file.id), kind })

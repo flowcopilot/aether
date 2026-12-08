@@ -40,11 +40,14 @@ try {
       mkdirSync(dataDir, { recursive: true, mode: 0o700 });
       const compile = () => {
         console.error('Building Aether locally; Rust 1.98+, a C compiler and CMake are required.');
-        const result = spawnSync('cargo', cargoArgs, { cwd: root, stdio: ['ignore', 2, 2] });
+        const result = spawnSync('cargo', cargoArgs, { cwd: root, stdio: ['ignore', 2, 2],
+          timeout: 30 * 60_000, killSignal: 'SIGKILL' });
+        if (result.error?.code === 'ETIMEDOUT') throw new Error('Aether build did not finish in 30 minutes');
         if (result.error || result.status !== 0) throw new Error('Aether build failed; install the documented build prerequisites and retry');
       };
       const supported = () => {
-        const probe = spawnSync(binary, ['node', 'serve', '--help'], { encoding: 'utf8' });
+        const probe = spawnSync(binary, ['node', 'serve', '--help'], { encoding: 'utf8',
+          timeout: 10_000, killSignal: 'SIGKILL' });
         return !probe.error && probe.status === 0 && probe.stdout.includes('--adapter');
       };
       if (build) compile();

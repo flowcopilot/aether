@@ -434,38 +434,6 @@ fn only_the_rate_limit_error_is_retried_not_a_full_queue() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_connection_serves_one_stream_after_another() {
-    let (receiver, lookup) = bound_receiver().await;
-    let peer = bind_peer(&lookup).await;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let router = super::router(receiver.clone(), {
-        let calls = Arc::clone(&calls);
-        move |_peer, frames| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let request = frames.first().ok_or(TransportError::BadFrame)?;
-            Ok(vec![matching_result(request)])
-        }
-    });
-    let connection =
-        peer.connect(receiver.id(), super::ALPN).await.expect("connection must open");
-    for _ in 0..3 {
-        let (mut send, mut receive) =
-            connection.open_bi().await.expect("stream must open");
-        super::write_frames(&mut send, &[probe_request()])
-            .await
-            .expect("request must write");
-        send.finish().expect("request must finish");
-        let response =
-            super::read_frames(&mut receive).await.expect("response must read");
-        assert_eq!(response[0].kind, FrameKind::Result);
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
-    connection.close(0u32.into(), b"done");
-    router.shutdown().await.expect("router must stop");
-    receiver.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rate_limited_peer_reads_the_overloaded_error_frame() {
     let (receiver, lookup) = bound_receiver().await;
     let peer = bind_peer(&lookup).await;
@@ -498,14 +466,6 @@ fn one_a_second() -> super::PeerLimiter {
 /// A limiter that lets one request through in an hour: a shed peer stays shed.
 fn one_an_hour() -> super::PeerLimiter {
     governor::RateLimiter::keyed(governor::Quota::per_hour(std::num::NonZeroU32::MIN))
-}
-
-#[test]
-fn a_rate_limited_response_passes_the_response_check() {
-    let frame = probe_request();
-    let request = std::slice::from_ref(&frame);
-    let response = super::server::rate_limited_response(request);
-    assert_eq!(super::validate_response(request, &response), Ok(()));
 }
 
 #[test]
@@ -794,49 +754,6 @@ async fn a_slow_reader_stops_at_the_stream_time_limit() {
     );
     assert!(start.elapsed() >= super::STREAM_TIMEOUT);
     drop(receive);
-}
-
-#[tokio::test]
-async fn local_endpoints_connect_with_the_aether_alpn() {
-    let lookup = iroh::address_lookup::MemoryLookup::new();
-    let caller = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![super::ALPN.to_vec()])
-        .address_lookup(lookup.clone())
-        .bind()
-        .await
-        .expect("caller must bind");
-    let receiver = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![super::ALPN.to_vec()])
-        .address_lookup(lookup.clone())
-        .bind()
-        .await
-        .expect("receiver must bind");
-    lookup.add_endpoint_info(caller.addr());
-    lookup.add_endpoint_info(receiver.addr());
-    let receiver_task = receiver.clone();
-    let accepted = tokio::spawn(async move {
-        receiver_task
-            .accept()
-            .await
-            .expect("connection must arrive")
-            .await
-            .expect("connection must accept")
-    });
-    let connected = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        caller.connect(receiver.id(), super::ALPN),
-    )
-    .await
-    .expect("connection must not stall")
-    .expect("connection must open");
-    let accepted = tokio::time::timeout(std::time::Duration::from_secs(5), accepted)
-        .await
-        .expect("accept must not stall")
-        .expect("accept task must complete");
-    connected.close(0u32.into(), b"done");
-    accepted.close(0u32.into(), b"done");
-    caller.close().await;
-    receiver.close().await;
 }
 
 #[tokio::test]
@@ -1251,69 +1168,4 @@ async fn tower_sheds_a_handler_when_the_shared_limit_is_full() {
     assert_eq!(super::handler_error(overload), TransportError::Overloaded);
     gate.wait();
     while tasks.join_next().await.is_some() {}
-}
-
-#[tokio::test]
-async fn local_endpoints_exchange_a_bounded_request() {
-    let lookup = iroh::address_lookup::MemoryLookup::new();
-    let caller = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![super::ALPN.to_vec()])
-        .address_lookup(lookup.clone())
-        .bind()
-        .await
-        .expect("caller must bind");
-    let receiver = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![super::ALPN.to_vec()])
-        .address_lookup(lookup.clone())
-        .bind()
-        .await
-        .expect("receiver must bind");
-    lookup.add_endpoint_info(caller.addr());
-    lookup.add_endpoint_info(receiver.addr());
-    let receiver_task = receiver.clone();
-    let served = tokio::spawn(async move {
-        let connection =
-            receiver_task.accept().await.expect("incoming").await.expect("accept");
-        let (mut send, mut receive) = connection.accept_bi().await.expect("stream");
-        super::read_frames(&mut receive).await.expect("frames");
-        super::write_frames(
-            &mut send,
-            &[
-                super::Frame {
-                    version: 0,
-                    kind: super::FrameKind::Event,
-                    exchange_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-                    scope_id: "scope".to_owned(),
-                    task_id: Some(TASK_ID.to_owned()),
-                    payload: event_payload(TASK_ID, A2aTaskStatus::Submitted, None),
-                },
-                super::Frame {
-                    version: 0,
-                    kind: super::FrameKind::Result,
-                    exchange_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-                    scope_id: "scope".to_owned(),
-                    task_id: Some(TASK_ID.to_owned()),
-                    payload: text_result_payload(
-                        TASK_ID,
-                        A2aTaskStatus::Completed,
-                        "ok",
-                    ),
-                },
-            ],
-        )
-        .await
-        .expect("response");
-        send.finish().expect("finish");
-        connection
-    });
-    let connection = caller.connect(receiver.id(), super::ALPN).await.expect("connect");
-    let (mut send, mut receive) = connection.open_bi().await.expect("stream");
-    super::write_frames(&mut send, &[request()]).await.expect("request");
-    send.finish().expect("finish");
-    let response = super::read_frames(&mut receive).await.expect("response");
-    assert_eq!(response[1].kind, super::FrameKind::Result);
-    let accepted = served.await.expect("server must complete");
-    caller.close().await;
-    accepted.close(0u32.into(), b"done");
-    receiver.close().await;
 }

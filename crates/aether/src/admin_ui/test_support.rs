@@ -15,6 +15,7 @@ use crate::admin::{
 };
 
 pub(super) const PORT: u16 = 3000;
+pub(super) const SESSION_TOKEN: &str = "private-fixture-token";
 
 pub(super) fn test_node_hub(
     data_dir: &std::path::Path,
@@ -168,10 +169,15 @@ pub(super) fn form_value(name: &str, value: &str) -> String {
     url.query().expect("query must exist").to_owned()
 }
 
-/// Opens `application`'s home page and returns its session cookie.
+/// Starts the same browser session as the private owner link.
+async fn start_session(application: &axum::Router) -> AxumTestResponse {
+    get_raw(application.clone(), &format!("/session?token={SESSION_TOKEN}")).await
+}
+
 pub(super) async fn session(application: &axum::Router) -> String {
-    let home = get(application.clone(), "/").await;
-    session_cookie_pair(home.set_cookie.as_deref().expect("home must set a cookie"))
+    let reply = start_session(application).await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    session_cookie_pair(reply.set_cookie.as_deref().expect("session must set a cookie"))
         .to_owned()
 }
 
@@ -198,6 +204,17 @@ pub(super) fn app(admin_ui: AdminUi) -> axum::Router {
 }
 
 pub(super) async fn get(app: axum::Router, path: &str) -> AxumTestResponse {
+    if path == "/admin.js" || path == "/styles.css" {
+        return get_raw(app, path).await;
+    }
+    let login = start_session(&app).await;
+    let cookie = login.set_cookie.as_deref().expect("session must set a cookie");
+    let mut page = get_with(app, path, session_cookie_pair(cookie)).await;
+    page.set_cookie = login.set_cookie;
+    page
+}
+
+pub(super) async fn get_raw(app: axum::Router, path: &str) -> AxumTestResponse {
     AxumTestResponse::from(
         app.oneshot(
             Request::builder()
@@ -212,8 +229,7 @@ pub(super) async fn get(app: axum::Router, path: &str) -> AxumTestResponse {
     .await
 }
 
-/// A page load in the session of `cookie`. A load without the cookie
-/// would start a new session and end that one.
+/// A page load in the session of `cookie`.
 pub(super) async fn get_with(
     app: axum::Router,
     path: &str,

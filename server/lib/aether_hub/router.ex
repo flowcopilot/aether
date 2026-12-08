@@ -1,8 +1,8 @@
 defmodule AetherHub.Router do
   @moduledoc """
-  The HTTP routes of the hub protocol (`protocol/hub/contract.json`). Every
-  rate limit is counted here: per request, per search, per directory read,
-  and for the account changes and access requests that succeed.
+  The HTTP routes of the hub protocol (`protocol/hub/contract.json`). Counts
+  limits for incoming requests and looks up the signed endpoint's account.
+  The handlers count limits for successful writes in their transactions.
   """
   use Plug.Router
 
@@ -11,6 +11,7 @@ defmodule AetherHub.Router do
 
   plug :match
   plug AetherHub.ClientIp
+  plug :admit_source
   plug AetherHub.Verify
   plug :admit
   plug :dispatch
@@ -91,15 +92,14 @@ defmodule AetherHub.Router do
   end
 
   put "/v1/account" do
-    %{endpoint: endpoint, account: account, client_ip: client_ip} = conn.assigns
+    %{endpoint: endpoint, client_ip: client_ip} = conn.assigns
 
     result =
       with {:ok, body} <- decode(conn) do
-        counted(Accounts.quota(account, body, client_ip), fn ->
-          Accounts.put(endpoint, account, body)
-        end)
+        Accounts.put(endpoint, body, client_ip)
       end
 
+    if match?({:ok, _}, result), do: Presence.seen(endpoint)
     reply(conn, result)
   end
 
@@ -112,19 +112,16 @@ defmodule AetherHub.Router do
   end
 
   get "/v1/invites" do
-    conn = fetch_query_params(conn)
-    reply(conn, as_account(conn, &Invites.list(&1, conn.query_params)))
+    result =
+      with {:ok, params} <- query_params(conn) do
+        as_account(conn, &Invites.list(&1, params))
+      end
+
+    reply(conn, result)
   end
 
   post "/v1/requests" do
-    result =
-      with {:ok, body} <- decode(conn) do
-        counted({:access_request, conn.assigns.endpoint}, fn ->
-          as_account(conn, &Invites.request(&1, body))
-        end)
-      end
-
-    reply(conn, result, 201)
+    reply(conn, with_body(conn, &Invites.request/2), 201)
   end
 
   post "/v1/invites/:id/approve" do
@@ -179,8 +176,12 @@ defmodule AetherHub.Router do
   end
 
   get "/v1/people" do
-    conn = fetch_query_params(conn)
-    reply(conn, search(conn, People.parse_search(conn.query_params), &People.search/3))
+    result =
+      with {:ok, params} <- query_params(conn) do
+        search(conn, People.parse_search(params), &People.search/3)
+      end
+
+    reply(conn, result)
   end
 
   put "/v1/listing" do
@@ -200,8 +201,12 @@ defmodule AetherHub.Router do
   end
 
   get "/v1/agents" do
-    conn = fetch_query_params(conn)
-    reply(conn, search(conn, Listings.parse_search(conn.query_params), &Listings.search/3))
+    result =
+      with {:ok, params} <- query_params(conn) do
+        search(conn, Listings.parse_search(params), &Listings.search/3)
+      end
+
+    reply(conn, result)
   end
 
   post "/v1/owner-links" do
@@ -224,11 +229,29 @@ defmodule AetherHub.Router do
     reply(conn, {:error, :not_found})
   end
 
+  defp admit_source(%Plug.Conn{path_info: ["v1" | _]} = conn, _opts) do
+    case RateLimit.admit(conn.assigns.client_ip) do
+      :ok -> conn
+      :rate_limited -> conn |> Reply.error(:rate_limited) |> halt()
+    end
+  end
+
+  defp admit_source(conn, _opts), do: conn
+
   defp admit(%Plug.Conn{assigns: %{endpoint: endpoint}} = conn, _opts) do
     case RateLimit.hit(:request, endpoint) do
       :ok ->
-        Presence.seen(endpoint)
-        assign(conn, :account, Accounts.fetch(endpoint))
+        account = Accounts.fetch(endpoint)
+        conn = assign(conn, :account, account)
+
+        if account do
+          register_before_send(conn, fn response ->
+            if response.status != Protocol.status(:rate_limited), do: Presence.seen(endpoint)
+            response
+          end)
+        else
+          conn
+        end
 
       :rate_limited ->
         conn |> Reply.error(:rate_limited) |> halt()
@@ -244,32 +267,20 @@ defmodule AetherHub.Router do
     with {:ok, body} <- decode(conn), do: as_account(conn, &fun.(&1, body))
   end
 
-  defp counted(nil, fun), do: fun.()
-
-  defp counted({bucket, key}, fun) do
-    with :ok <- limited(RateLimit.check(bucket, key)) do
-      case fun.() do
-        # An answer that changed nothing counts nothing.
-        {:ok, value, :open} ->
-          {:ok, value}
-
-        {:ok, _value} = ok ->
-          RateLimit.hit(bucket, key)
-          ok
-
-        error ->
-          error
-      end
+  # A lookup or a search counts against its limits only when the node has
+  # an account and the parameters are valid.
+  defp search(conn, parsed, fun) do
+    with {:ok, first, second} <- parsed do
+      as_account(conn, fn account ->
+        with :ok <- count_search(conn), do: fun.(account, first, second)
+      end)
     end
   end
 
-  # A lookup or a search: the parsed request, then the search limits, then
-  # the account.
-  defp search(conn, parsed, fun) do
-    with {:ok, first, second} <- parsed,
-         :ok <- count_search(conn) do
-      as_account(conn, &fun.(&1, first, second))
-    end
+  defp query_params(conn) do
+    {:ok, fetch_query_params(conn).query_params}
+  rescue
+    Plug.Conn.InvalidQueryError -> {:error, :invalid}
   end
 
   defp count_search(conn) do

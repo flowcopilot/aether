@@ -76,11 +76,23 @@ fn write_json_line<W: Write>(
     writer: &Mutex<W>,
     message: &impl Serialize,
 ) -> Result<(), ExecutionError> {
-    let mut line = serde_json::to_vec(message).map_err(|_| ExecutionError::Protocol)?;
-    line.push(b'\n');
     let mut writer = writer.lock().map_err(|_| ExecutionError::Unavailable)?;
+    write_json_line_to(&mut *writer, message)
+}
+
+fn write_json_line_to(
+    writer: &mut impl Write,
+    message: &impl Serialize,
+) -> Result<(), ExecutionError> {
+    let line = json_line(message)?;
     writer.write_all(&line).map_err(|_| ExecutionError::Unavailable)?;
     writer.flush().map_err(|_| ExecutionError::Unavailable)
+}
+
+fn json_line(message: &impl Serialize) -> Result<Vec<u8>, ExecutionError> {
+    let mut line = serde_json::to_vec(message).map_err(|_| ExecutionError::Protocol)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 /// How many task IDs `EarlyCancels` keeps in each of its lists.

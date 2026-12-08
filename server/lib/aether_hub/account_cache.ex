@@ -44,7 +44,7 @@ defmodule AetherHub.AccountCache do
   """
   use GenServer
 
-  alias AetherHub.{Account, Clock, Repo}
+  alias AetherHub.{Account, Clock, ReadRepo}
 
   @table :aether_hub_accounts
   # How long a copy stays, in seconds.
@@ -122,10 +122,23 @@ defmodule AetherHub.AccountCache do
   end
 
   defp read(endpoint) do
-    case Repo.get(Account, endpoint) do
+    case ReadRepo.get(Account, endpoint) do
       nil -> nil
       account -> %{account | version: nil}
     end
+  end
+
+  @doc "Removes expired copies and marks that no reader finished."
+  def sweep do
+    clock_cutoff = Clock.now() - @ttl
+    mark_cutoff = System.monotonic_time(:second) - @claim_ttl
+
+    :ets.select_delete(@table, [
+      {{:_, :loading, {:_, :"$1"}}, [{:<, :"$1", mark_cutoff}], [true]},
+      {{:_, :_, :"$1"}, [{:is_integer, :"$1"}, {:"=<", :"$1", clock_cutoff}], [true]}
+    ])
+
+    :ok
   end
 
   @impl true

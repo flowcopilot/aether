@@ -15,6 +15,7 @@ defmodule AetherHub.Invites do
 
   alias AetherHub.{
     Account,
+    Accounts,
     Blocks,
     Clock,
     Contacts,
@@ -24,6 +25,7 @@ defmodule AetherHub.Invites do
     Notify,
     Params,
     Protocol,
+    RateLimit,
     ReadRepo,
     Repo,
     Versions
@@ -63,9 +65,10 @@ defmodule AetherHub.Invites do
   ## Making rows
 
   @doc "The personal agent `account` invites the personal agent `to` for `days` days."
-  def invite(%Account{} = me, %{"to" => to, "days" => days})
-      when is_binary(to) and is_integer(days) and days in @days do
+  def invite(%Account{endpoint: endpoint}, %{"to" => to, "days" => days} = body)
+      when map_size(body) == 2 and is_binary(to) and is_integer(days) and days in @days do
     Versions.commit(fn ->
+      me = Accounts.in_write!(endpoint)
       # A service agent gets access only by request.
       if me.kind == @service, do: Repo.rollback(:forbidden)
 
@@ -83,43 +86,40 @@ defmodule AetherHub.Invites do
   @doc """
   `account` asks the listed service agent `to` for access for `days` days.
   The row has the service as its sender, because the service signs the
-  line. `{:ok, row}` for a new row, or `{:ok, row, :open}` with an open row
-  between the two, unchanged.
+  line. `{:ok, row}` for a new row, or the open request for that service,
+  unchanged.
   """
-  def request(%Account{} = me, %{"to" => to, "days" => days} = body)
+  def request(%Account{endpoint: endpoint}, %{"to" => to, "days" => days} = body)
       when map_size(body) == 2 and is_binary(to) and is_integer(days) and days in @days do
     Versions.commit(fn ->
+      me = Accounts.in_write!(endpoint)
       service = Repo.ok!(Names.find(to, @service))
 
       if service.endpoint == me.endpoint, do: Repo.rollback(:invalid)
       # An unlisted service agent gets the answer of an unknown name.
       unless Listings.listed?(service.endpoint), do: Repo.rollback(:not_found)
 
-      case open_between(service.endpoint, me.endpoint) do
+      case open_request(service.endpoint, endpoint) do
         %Invite{} = open ->
-          {{json(open, Account.full_name(service), Account.full_name(me), me.endpoint), :open},
-           []}
+          {json(open, Account.full_name(service), Account.full_name(me), endpoint), []}
 
         nil ->
-          if open_requests(me.endpoint) >= @max_open_requests, do: Repo.rollback(:limit)
-          insert(service, me, days, me.endpoint, @origin_request)
+          RateLimit.count_write!(:access_request, endpoint)
+          if open_requests(endpoint) >= @max_open_requests, do: Repo.rollback(:limit)
+          insert(service, me, days, endpoint, @origin_request)
       end
     end)
-    |> case do
-      {:ok, {row, :open}} -> {:ok, row, :open}
-      result -> result
-    end
   end
 
   def request(_account, _body), do: {:error, :invalid}
 
-  defp open_between(one, other) do
+  defp open_request(service, requester) do
     Repo.one(
       from i in open(),
         where:
-          (i.sender_endpoint == ^one and i.receiver_endpoint == ^other) or
-            (i.sender_endpoint == ^other and i.receiver_endpoint == ^one),
-        limit: 1
+          i.sender_endpoint == ^service and i.receiver_endpoint == ^requester and
+            i.origin == ^@origin_request,
+        where: ^Blocks.visible_to(requester)
     )
   end
 
@@ -191,7 +191,8 @@ defmodule AetherHub.Invites do
     transition(account, id, :accept, [])
   end
 
-  def deliver(%Account{} = account, id, %{"bundle" => bundle}) when is_binary(bundle) do
+  def deliver(%Account{} = account, id, %{"bundle" => bundle} = body)
+      when map_size(body) == 1 and is_binary(bundle) do
     if String.starts_with?(bundle, @bundle_prefix) and byte_size(bundle) <= @bundle_max do
       transition(account, id, :deliver, bundle: bundle)
     else
@@ -240,7 +241,7 @@ defmodule AetherHub.Invites do
   Before delivery the receiver does not see the sender endpoint, so it
   names the row.
   """
-  def block_target(%Account{endpoint: endpoint}, id) do
+  def block_target(endpoint, id) do
     case Repo.one(from i in open(), where: i.id == ^id) do
       %Invite{origin: @origin_invite, receiver_endpoint: ^endpoint, hidden_from: nil} = invite ->
         {:ok, invite.sender_endpoint}
@@ -293,6 +294,8 @@ defmodule AetherHub.Invites do
   # the version come from one committed state and the read takes no write lock.
   defp snapshot(endpoint) do
     ReadRepo.snapshot(fn ->
+      version = Versions.current(endpoint) || ReadRepo.rollback(:no_account)
+
       invites =
         from(i in open(),
           join: s in Account,
@@ -310,7 +313,7 @@ defmodule AetherHub.Invites do
           json(i, Account.full_name(from), Account.full_name(to), endpoint)
         end)
 
-      %{"version" => Versions.current(endpoint), "invites" => invites}
+      %{"version" => version, "invites" => invites}
     end)
   end
 
@@ -352,18 +355,19 @@ defmodule AetherHub.Invites do
   end
 
   def delete_between(one, other) do
-    Repo.delete_all(
-      from i in Invite,
+    between =
+      from i in open(),
         where:
           (i.sender_endpoint == ^one and i.receiver_endpoint == ^other) or
             (i.sender_endpoint == ^other and i.receiver_endpoint == ^one)
-    )
 
-    :ok
+    touched = between |> Repo.all() |> Enum.flat_map(&sides/1)
+    Repo.delete_all(between)
+    touched
   end
 
   @doc """
-  Deletes every expired row and wakes both sides of each. It deletes at most
+  Deletes every expired row and wakes the sides that could see it. It deletes at most
   `chunk` rows in one transaction, and bumps the versions of that chunk's
   endpoints in the same transaction: a large backlog neither exceeds the
   variable limit of SQLite nor holds the writer for long. `:ok`, or the
@@ -381,13 +385,13 @@ defmodule AetherHub.Invites do
             from i in Invite,
               where: i.created_at <= ^cutoff,
               limit: ^chunk,
-              select: {i.id, i.sender_endpoint, i.receiver_endpoint}
+              select: struct(i, [:id, :sender_endpoint, :receiver_endpoint, :hidden_from])
           )
 
-        ids = for {id, _sender, _receiver} <- rows, do: id
+        ids = Enum.map(rows, & &1.id)
         Repo.delete_all(from i in Invite, where: i.id in ^ids)
 
-        touched = Enum.flat_map(rows, fn {_id, sender, receiver} -> [sender, receiver] end)
+        touched = Enum.flat_map(rows, &sides/1)
         {length(rows), Enum.uniq(touched)}
       end)
 

@@ -40,7 +40,7 @@ export class Mailbox {
       if (this.active?.id === message.id && !this.active.stopped) this.stopActive();
       return;
     }
-    if (this.pending.has(message.id) || this.active?.id === message.id) return;
+    if (this.pending.has(message.id) || (this.active?.id === message.id && !this.active.stopped)) return;
     if (!this.connected || this.pending.size >= this.capacity) {
       this.send({ type: 'failed', id: message.id });
       return;

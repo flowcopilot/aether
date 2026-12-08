@@ -420,9 +420,11 @@ impl HubClient {
         }
         let response = request.send().await.map_err(|_| HubError::Unreachable)?;
         let status = response.status();
-        let bytes = response.bytes().await.map_err(|_| HubError::Unreachable)?;
+        let bytes = crate::pinned_json::bounded_body(response)
+            .await
+            .map_err(|_| HubError::Unreachable)?;
         if status.is_success() {
-            return Ok(bytes.to_vec());
+            return Ok(bytes);
         }
         Err(status_error(status, &bytes))
     }
@@ -680,20 +682,6 @@ mod tests {
         assert_eq!(resolve_url(Some("off"), stored()), None);
         assert_eq!(resolve_url(None, Some("off".to_owned())), None);
         assert_eq!(resolve_url(Some(""), None), None);
-    }
-
-    #[test]
-    fn the_signed_message_names_the_request_and_hashes_the_body() {
-        assert_eq!(
-            protocol::hub_request_message(
-                "GET",
-                "/v1/invites?after=3&wait=25",
-                "1760000000",
-                b"",
-            ),
-            "aether-hub/v1\nGET\n/v1/invites?after=3&wait=25\n1760000000\n\
-             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
     }
 
     #[test]

@@ -71,7 +71,11 @@ live_model() {
 retry_model() {
   mock_tries="$1"
   shift
-  retry "${live:+6}${live:-$mock_tries}" "${live:+20}${live:-3}" "$@"
+  if [ -n "${live:-}" ]; then
+    retry 6 20 "$@"
+  else
+    retry "$mock_tries" 3 "$@"
+  fi
 }
 
 logs_contain() {

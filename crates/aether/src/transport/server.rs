@@ -1,6 +1,15 @@
 #![allow(clippy::redundant_pub_crate)]
 
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -13,6 +22,7 @@ use tokio_util::{
 use tower::{
     BoxError, ServiceBuilder, ServiceExt, service_fn, util::BoxCloneSyncService,
 };
+use tracing::Instrument;
 
 use super::wire::{
     A2aError, ALPN, Frame, FrameKind, HANDLER_TIMEOUT, MAX_CONNECTIONS,
@@ -23,6 +33,40 @@ use super::wire::{
 };
 
 pub(crate) type PeerLimiter = DefaultKeyedRateLimiter<String>;
+const CONNECTIONS_PER_PEER: usize = 2;
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(180);
+type PeerConnections = Mutex<HashMap<iroh::EndpointId, usize>>;
+
+struct PeerConnection {
+    counts: Arc<PeerConnections>,
+    peer: iroh::EndpointId,
+}
+
+impl PeerConnection {
+    fn acquire(counts: &Arc<PeerConnections>, peer: iroh::EndpointId) -> Option<Self> {
+        let mut active = counts.lock().ok()?;
+        let count = active.entry(peer).or_default();
+        if *count >= CONNECTIONS_PER_PEER {
+            return None;
+        }
+        *count = count.saturating_add(1);
+        drop(active);
+        Some(Self { counts: Arc::clone(counts), peer })
+    }
+}
+
+impl Drop for PeerConnection {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.counts.lock()
+            && let Some(count) = active.get_mut(&self.peer)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.peer);
+            }
+        }
+    }
+}
 type HandlerService = BoxCloneSyncService<(String, Vec<Frame>), Vec<Frame>, BoxError>;
 
 pub async fn bind_node(
@@ -118,6 +162,8 @@ where
                 handler: handler_service(handler),
                 limiter: Arc::new(limiter),
                 permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
+                peers: Arc::default(),
+                admissions: AtomicUsize::new(0),
                 cancellation: CancellationToken::new(),
                 tasks: TaskTracker::new(),
             },
@@ -129,6 +175,8 @@ struct AetherProtocol {
     handler: HandlerService,
     limiter: Arc<PeerLimiter>,
     permits: Arc<tokio::sync::Semaphore>,
+    peers: Arc<PeerConnections>,
+    admissions: AtomicUsize,
     cancellation: CancellationToken,
     tasks: TaskTracker,
 }
@@ -148,15 +196,28 @@ impl iroh::protocol::ProtocolHandler for AetherProtocol {
             connection.close(0u32.into(), b"overload");
             return Ok(());
         };
+        let Some(peer) = PeerConnection::acquire(&self.peers, connection.remote_id())
+        else {
+            connection.close(0u32.into(), b"overload");
+            return Ok(());
+        };
+        // A stopped identity needs no bucket after its quota has refilled.
+        if self.admissions.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
+            self.limiter.retain_recent();
+            self.limiter.shrink_to_fit();
+        }
         let handler = self.handler.clone();
         let limiter = Arc::clone(&self.limiter);
         let cancellation = self.cancellation.clone();
         self.tasks
             .spawn(async move {
                 let _permit = permit;
+                let _peer = peer;
                 tokio::select! {
                     () = cancellation.cancelled() => Ok(()),
-                    result = serve_connected(connection, handler, limiter) => result,
+                    result = tokio::time::timeout(
+                        CONNECTION_LIFETIME, serve_connected(connection, handler, limiter)
+                    ) => result.unwrap_or(Err(TransportError::Timeout)),
                 }
             })
             .await
@@ -208,8 +269,11 @@ async fn serve_connected(
                 (Phase::Linger, Ok(Err(_)) | Err(_)) => return Ok(()),
             };
         phase = Phase::Linger;
-        serve_stream(&authenticated_endpoint, send, receive, &handler, &limiter)
-            .await?;
+        if !serve_stream(&authenticated_endpoint, send, receive, &handler, &limiter)
+            .await?
+        {
+            return Ok(());
+        }
     }
 }
 
@@ -219,14 +283,13 @@ async fn serve_stream(
     mut receive: iroh::endpoint::RecvStream,
     handler: &HandlerService,
     limiter: &PeerLimiter,
-) -> Result<(), TransportError> {
+) -> Result<bool, TransportError> {
     let request = read_frames(&mut receive).await?;
     if limiter.check_key(&authenticated_endpoint.to_owned()).is_err() {
         let response = rate_limited_response(&request);
         write_frames(&mut send, &response).await?;
-        return send
-            .finish()
-            .map_err(|error| TransportError::Network(error.to_string()));
+        send.finish().map_err(|error| TransportError::Network(error.to_string()))?;
+        return Ok(true);
     }
     let request_frame = request.first().ok_or(TransportError::BadFrame)?;
     let span = tracing::info_span!(
@@ -236,19 +299,25 @@ async fn serve_stream(
         exchange = %request_frame.exchange_id,
         task = %request_frame.task_id.as_deref().unwrap_or_default(),
     );
-    let _enter = span.enter();
     let response = handler
         .clone()
         .oneshot((authenticated_endpoint.to_owned(), request.clone()))
+        .instrument(span)
         .await
         .map_err(handler_error);
+    let denied = matches!(response, Err(TransportError::PermissionDenied));
     let response = match response {
         Ok(response) if validate_response(&request, &response).is_ok() => response,
         Ok(_) => error_response(&request, &TransportError::InvalidOrder),
         Err(error) => error_response(&request, &error),
     };
     write_frames(&mut send, &response).await?;
-    send.finish().map_err(|error| TransportError::Network(error.to_string()))
+    send.finish().map_err(|error| TransportError::Network(error.to_string()))?;
+    if denied {
+        // Let the peer read the refusal before releasing the connection.
+        let _ = tokio::time::timeout(RESPONSE_LINGER, send.stopped()).await;
+    }
+    Ok(!denied)
 }
 
 pub(crate) fn handler_service<F>(handler: F) -> HandlerService

@@ -23,6 +23,7 @@ pub use a2a::{
 pub const ALPN: &[u8] = b"aether/a2a/0";
 pub const A2A_PROTOCOL_VERSION: &str = "1.0";
 pub(crate) const MAX_FRAME_BYTES: usize = 1_048_576;
+pub(crate) const MAX_SCOPE_ID_BYTES: usize = 1024;
 pub const MAX_EXCHANGE_BYTES: usize = 4_194_304;
 pub const MAX_FRAMES: usize = 64;
 pub(crate) const MAX_CONNECTIONS: usize = 32;
@@ -511,7 +512,7 @@ pub(crate) fn validate_header(frames: &[Frame]) -> Result<&Frame, TransportError
         return Err(TransportError::InvalidOrder);
     }
     if !valid_exchange_id(&first.exchange_id)
-        || first.scope_id.is_empty()
+        || !valid_scope_id(&first.scope_id)
         || frames.iter().any(|frame| {
             frame.task_id.as_deref().is_none_or(|task_id| {
                 task_id.is_empty() || Uuid::parse_str(task_id).is_err()
@@ -688,6 +689,10 @@ fn validate_parts(parts: Option<&serde_json::Value>) -> Result<(), TransportErro
         }
     }
     Ok(())
+}
+
+pub(crate) const fn valid_scope_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_SCOPE_ID_BYTES
 }
 
 pub(crate) fn valid_exchange_id(value: &str) -> bool {

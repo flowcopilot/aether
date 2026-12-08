@@ -15,11 +15,28 @@ use crate::{StoreError, migrate::open_connection, sql_named};
 
 pub const PACT_DATABASE: &str = "pact.sqlite";
 
-pub const PACT_MIGRATIONS: &[&str] =
-    &[include_str!("../migrations/pact/001_initial.sql")];
+pub const PACT_MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/pact/001_initial.sql"),
+    include_str!("../migrations/pact/002_credential_expiry.sql"),
+];
 
 pub struct PactStore {
     connection: Connection,
+}
+
+/// The reservation that may complete or discard one message.
+#[derive(Clone, Copy)]
+pub struct MessageAttempt<'a> {
+    pub context_id: &'a str,
+    pub message_id: &'a str,
+    pub created_at: i64,
+}
+
+/// A receipt that is committed with its message reply.
+pub struct MessageReceipt {
+    pub grant_id: String,
+    pub jws: String,
+    pub created_at: i64,
 }
 
 /// A conversation's owner and state.
@@ -181,7 +198,10 @@ impl PactStore {
         idle_before: i64,
         now: i64,
     ) -> Result<usize, StoreError> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        )?;
         let closed = transaction.execute_cached(
             "UPDATE pact_contexts SET closed_at=?2 WHERE closed_at IS NULL AND updated_at < ?1",
             params![idle_before, now],
@@ -196,70 +216,89 @@ impl PactStore {
 
     // -- Messages (§4.3) --
 
-    /// Records `message_id` in an open context, or reports the stored
-    /// reply of an earlier send with the same id.
+    /// Records a message in an open context or returns its earlier reply.
+    /// An unanswered reservation can be replaced once its turn deadline
+    /// has passed. Only the resulting attempt may settle the replacement.
     pub fn reserve_message(
         &mut self,
-        context_id: &str,
-        message_id: &str,
+        attempt: MessageAttempt<'_>,
         request_text: &str,
-        now: i64,
+        stale_before: i64,
     ) -> Result<Reservation, StoreError> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let existing: Option<Option<String>> = transaction
+        let MessageAttempt { context_id, message_id, created_at } = attempt;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        )?;
+        let existing: Option<(Option<String>, i64)> = transaction
             .query_row_cached(
-                "SELECT response FROM pact_messages WHERE context_id=?1 AND message_id=?2",
+                "SELECT response, created_at FROM pact_messages WHERE context_id=?1 AND message_id=?2",
                 params![context_id, message_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(response) = existing {
-            return Ok(Reservation::Existing(response));
+        if let Some((response, reserved_at)) = existing {
+            if response.is_some() || reserved_at >= stale_before {
+                return Ok(Reservation::Existing(response));
+            }
+            discard_attempt(
+                &transaction,
+                MessageAttempt { context_id, message_id, created_at: reserved_at },
+            )?;
         }
         let open = transaction.execute_cached(
             "UPDATE pact_contexts SET updated_at=?2 WHERE context_id=?1 AND closed_at IS NULL",
-            params![context_id, now],
+            params![context_id, created_at],
         )?;
         if open != 1 {
             return Err(StoreError::NotFound);
         }
         transaction.execute_cached(
             "INSERT INTO pact_messages(context_id, message_id, sequence, request_text, created_at) VALUES (?1, ?2, (SELECT COALESCE(MAX(sequence), 0) + 1 FROM pact_messages WHERE context_id=?1), ?3, ?4)",
-            params![context_id, message_id, request_text, now],
+            params![context_id, message_id, request_text, created_at],
         )?;
         transaction.commit()?;
         Ok(Reservation::New)
     }
 
-    /// Stores the reply a retry gets back. `reply_text` is `None` for a
-    /// reply that did not answer the turn, such as a step-up; such a turn
-    /// stays out of later transcripts.
+    /// Commits the reply and its receipt together. A failed reply cannot
+    /// leave a receipt behind. An unanswered step-up has no reply text.
     pub fn complete_message(
         &self,
-        context_id: &str,
-        message_id: &str,
+        attempt: MessageAttempt<'_>,
         reply_text: Option<&str>,
         response: &str,
+        receipt: Option<&MessageReceipt>,
     ) -> Result<(), StoreError> {
-        let changed = self.connection.execute_cached(
-            "UPDATE pact_messages SET reply_text=?3, response=?4 WHERE context_id=?1 AND message_id=?2 AND response IS NULL",
-            params![context_id, message_id, reply_text, response],
+        let MessageAttempt { context_id, message_id, created_at } = attempt;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
         )?;
-        if changed == 1 { Ok(()) } else { Err(StoreError::InvalidState) }
+        let changed = transaction.execute_cached(
+            "UPDATE pact_messages SET reply_text=?4, response=?5 WHERE context_id=?1 AND message_id=?2 AND created_at=?3 AND response IS NULL",
+            params![context_id, message_id, created_at, reply_text, response],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::InvalidState);
+        }
+        if let Some(receipt) = receipt {
+            // Older versions could leave a receipt without a reply.
+            transaction.execute_cached(
+                "INSERT INTO pact_receipts(context_id, message_id, grant_id, jws, created_at) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(context_id, message_id) DO UPDATE SET grant_id=excluded.grant_id, jws=excluded.jws, created_at=excluded.created_at",
+                params![context_id, message_id, receipt.grant_id, receipt.jws, receipt.created_at],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
-    /// Forgets a reserved message whose turn failed before it had a reply,
-    /// so a retry runs it again.
+    /// Forgets one unanswered attempt without touching a later retry.
     pub fn discard_message(
         &self,
-        context_id: &str,
-        message_id: &str,
+        attempt: MessageAttempt<'_>,
     ) -> Result<(), StoreError> {
-        self.connection.execute_cached(
-            "DELETE FROM pact_messages WHERE context_id=?1 AND message_id=?2 AND response IS NULL",
-            params![context_id, message_id],
-        )?;
-        Ok(())
+        discard_attempt(&self.connection, attempt)
     }
 
     /// The last `limit` answered turns before `message_id`, oldest first,
@@ -339,7 +378,10 @@ impl PactStore {
         grant: &PactGrant,
         now: i64,
     ) -> Result<(), StoreError> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            TransactionBehavior::Immediate,
+        )?;
         let changed = transaction.execute_cached(
             "UPDATE pact_device_authorizations SET status=?4, grant_id=?2 WHERE user_code=?1 AND status=?5 AND expires_at > ?3",
             params![
@@ -497,18 +539,24 @@ impl PactStore {
 
     // -- Receipts (§5.6) --
 
-    pub fn put_receipt(
-        &self,
-        context_id: &str,
-        message_id: &str,
-        grant_id: &str,
-        jws: &str,
+    /// Forgets expired OAuth device grants and refresh tokens. An active
+    /// authorization remains available for polling until its expiry.
+    pub fn delete_expired_authorizations(
+        &mut self,
         now: i64,
     ) -> Result<(), StoreError> {
-        self.connection.execute_cached(
-            "INSERT INTO pact_receipts(context_id, message_id, grant_id, jws, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![context_id, message_id, grant_id, jws, now],
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_cached(
+            "DELETE FROM pact_device_authorizations WHERE expires_at <= ?1",
+            [now],
         )?;
+        transaction.execute_cached(
+            "DELETE FROM pact_refresh_tokens WHERE expires_at <= ?1",
+            [now],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -550,6 +598,17 @@ struct DeviceRow {
     interval: i64,
     last_polled_at: Option<i64>,
     expires_at: i64,
+}
+
+fn discard_attempt(
+    connection: &Connection,
+    attempt: MessageAttempt<'_>,
+) -> Result<(), StoreError> {
+    connection.execute_cached(
+        "DELETE FROM pact_messages WHERE context_id=?1 AND message_id=?2 AND created_at=?3 AND response IS NULL",
+        params![attempt.context_id, attempt.message_id, attempt.created_at],
+    )?;
+    Ok(())
 }
 
 fn insert_grant(connection: &Connection, grant: &PactGrant) -> Result<(), StoreError> {
@@ -620,25 +679,60 @@ mod tests {
         }
     }
 
+    fn attempt<'a>(
+        context_id: &'a str,
+        message_id: &'a str,
+        created_at: i64,
+    ) -> super::MessageAttempt<'a> {
+        super::MessageAttempt { context_id, message_id, created_at }
+    }
+
+    #[test]
+    fn only_a_current_attempt_can_settle_an_unanswered_message() {
+        let (_directory, mut store) = store();
+        store.create_context("c", "brand", "https://pa.example", "user", 1).unwrap();
+        let old = attempt("c", "m1", 2);
+        let retry = attempt("c", "m1", 100);
+        assert_eq!(store.reserve_message(old, "hello", 0), Ok(Reservation::New));
+        assert_eq!(store.reserve_message(retry, "hello", 50), Ok(Reservation::New));
+        store.discard_message(old).unwrap();
+        assert_eq!(
+            store.complete_message(old, Some("stale"), "{}", None),
+            Err(StoreError::InvalidState)
+        );
+        store.complete_message(retry, Some("fresh"), "{}", None).unwrap();
+        assert_eq!(
+            store.reserve_message(attempt("c", "m1", 200), "hello", 150),
+            Ok(Reservation::Existing(Some("{}".to_owned())))
+        );
+    }
+
     #[test]
     fn a_retry_returns_the_stored_reply_and_a_running_turn_has_none() {
         let (_directory, mut store) = store();
         store.create_context("c", "review", "https://pa.example", "user-1", 1).unwrap();
         assert_eq!(
-            store.reserve_message("c", "m1", "hello", 2).unwrap(),
+            store.reserve_message(attempt("c", "m1", 2), "hello", i64::MIN).unwrap(),
             Reservation::New
         );
         assert_eq!(
-            store.reserve_message("c", "m1", "hello", 3).unwrap(),
+            store.reserve_message(attempt("c", "m1", 3), "hello", i64::MIN).unwrap(),
             Reservation::Existing(None),
         );
-        store.complete_message("c", "m1", Some("hi"), "{\"message\":1}").unwrap();
+        store
+            .complete_message(
+                attempt("c", "m1", 2),
+                Some("hi"),
+                "{\"message\":1}",
+                None,
+            )
+            .unwrap();
         assert_eq!(
-            store.reserve_message("c", "m1", "hello", 4).unwrap(),
+            store.reserve_message(attempt("c", "m1", 4), "hello", i64::MIN).unwrap(),
             Reservation::Existing(Some("{\"message\":1}".to_owned())),
         );
         assert_eq!(
-            store.complete_message("c", "m1", Some("again"), "{}"),
+            store.complete_message(attempt("c", "m1", 2), Some("again"), "{}", None),
             Err(StoreError::InvalidState),
         );
     }
@@ -647,10 +741,10 @@ mod tests {
     fn a_discarded_turn_can_run_again() {
         let (_directory, mut store) = store();
         store.create_context("c", "review", "https://pa.example", "user-1", 1).unwrap();
-        store.reserve_message("c", "m1", "hello", 2).unwrap();
-        store.discard_message("c", "m1").unwrap();
+        store.reserve_message(attempt("c", "m1", 2), "hello", i64::MIN).unwrap();
+        store.discard_message(attempt("c", "m1", 2)).unwrap();
         assert_eq!(
-            store.reserve_message("c", "m1", "hello", 3).unwrap(),
+            store.reserve_message(attempt("c", "m1", 3), "hello", i64::MIN).unwrap(),
             Reservation::New
         );
     }
@@ -662,10 +756,10 @@ mod tests {
         for (id, text, reply) in
             [("m1", "one", Some("1")), ("m2", "two", None), ("m3", "three", Some("3"))]
         {
-            store.reserve_message("c", id, text, 2).unwrap();
-            store.complete_message("c", id, reply, "{}").unwrap();
+            store.reserve_message(attempt("c", id, 2), text, i64::MIN).unwrap();
+            store.complete_message(attempt("c", id, 2), reply, "{}", None).unwrap();
         }
-        store.reserve_message("c", "m4", "four", 3).unwrap();
+        store.reserve_message(attempt("c", "m4", 3), "four", i64::MIN).unwrap();
         assert_eq!(
             store.transcript("c", "m4", 10).unwrap(),
             [("one".to_owned(), "1".to_owned()), ("three".to_owned(), "3".to_owned())],
@@ -685,17 +779,17 @@ mod tests {
         store
             .create_context("new", "review", "https://pa.example", "user-1", 1)
             .unwrap();
-        store.reserve_message("old", "m1", "secret", 2).unwrap();
-        store.reserve_message("new", "m1", "kept", 50).unwrap();
+        store.reserve_message(attempt("old", "m1", 2), "secret", i64::MIN).unwrap();
+        store.reserve_message(attempt("new", "m1", 50), "kept", i64::MIN).unwrap();
         assert_eq!(store.close_idle_contexts(10, 60).unwrap(), 1);
         assert!(store.context("old").unwrap().unwrap().closed);
         assert!(!store.context("new").unwrap().unwrap().closed);
         assert_eq!(
-            store.reserve_message("old", "m2", "late", 61),
+            store.reserve_message(attempt("old", "m2", 61), "late", i64::MIN),
             Err(StoreError::NotFound),
         );
         assert_eq!(
-            store.reserve_message("new", "m1", "kept", 61).unwrap(),
+            store.reserve_message(attempt("new", "m1", 61), "kept", i64::MIN).unwrap(),
             Reservation::Existing(None),
         );
     }
@@ -870,9 +964,28 @@ mod tests {
     #[test]
     fn receipts_are_kept_per_grant() {
         let (_directory, store) = store();
-        store.put_receipt("c", "m1", "g", "a.b.c", 1).unwrap();
-        store.put_receipt("c", "m2", "g", "d.e.f", 2).unwrap();
-        store.put_receipt("c", "m3", "other", "g.h.i", 3).unwrap();
+        let mut store = store;
+        store.create_context("c", "brand", "https://pa.example", "user", 0).unwrap();
+        for (id, grant, jws, at) in [
+            ("m1", "g", "a.b.c", 1),
+            ("m2", "g", "d.e.f", 2),
+            ("m3", "other", "g.h.i", 3),
+        ] {
+            store.reserve_message(attempt("c", id, at), "request", i64::MIN).unwrap();
+            let receipt = super::MessageReceipt {
+                grant_id: grant.to_owned(),
+                jws: jws.to_owned(),
+                created_at: at,
+            };
+            store
+                .complete_message(
+                    attempt("c", id, at),
+                    Some("reply"),
+                    "{}",
+                    Some(&receipt),
+                )
+                .unwrap();
+        }
         assert_eq!(store.receipts("g").unwrap(), ["a.b.c", "d.e.f"]);
     }
 

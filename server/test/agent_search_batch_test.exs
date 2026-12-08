@@ -58,7 +58,7 @@ defmodule AetherHub.AgentSearchBatchTest do
 
     :telemetry.attach(
       id,
-      [:aether_hub, :repo, :query],
+      [:aether_hub, :read_repo, :query],
       fn _event, _measure, _meta, _config -> if self() == test, do: send(test, {:query, id}) end,
       nil
     )

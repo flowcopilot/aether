@@ -17,7 +17,7 @@ defmodule AetherHub.Presence do
 
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
-  @doc "Records a signed request from `endpoint` now."
+  @doc "Records a signed request from the account of `endpoint` now."
   def seen(endpoint) do
     :ets.insert(@table, {endpoint, Clock.now()})
     :ok

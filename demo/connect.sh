@@ -7,13 +7,13 @@ set -eu
 
 here="$(cd "$(dirname "$0")" && pwd)"
 . "$here/../scripts/lib.sh"
-compose="docker compose -f $here/compose.yml"
-call="python3 $here/mcp-call.py"
+compose() { docker compose -f "$here/compose.yml" "$@"; }
+call() { python3 "$here/mcp-call.py" "$@"; }
 
 # node_id <service> <node log>: sets id to the endpoint ID that the node
 # printed, and fails while it has printed none.
 node_id() {
-  id="$($compose exec -T "$1" cat "$2" 2>/dev/null | endpoint_id)"
+  id="$(compose exec -T "$1" cat "$2" 2>/dev/null | endpoint_id)"
   [ -n "$id" ]
 }
 
@@ -26,16 +26,16 @@ endpoint() {
 # invite <host> <guest> <guest endpoint ID>: the host grants the guest access
 # and the guest imports the code. Prints the host's agent name on the guest.
 invite() {
-  code="$($call "$1" aether.invites.code_create \
-    "{\"friend_name\":\"$2\",\"endpoint_id\":\"$3\",\"days\":30}" \
+  code="$(call "$1" aether.invites.code_create \
+    "$(python3 -c 'import json,sys; print(json.dumps(dict(friend_name=sys.argv[1], endpoint_id=sys.argv[2], days=30)))' "$2" "$3")" \
     | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')"
   [ -n "$code" ] || { echo "connect: $1 made no code for $2" >&2; exit 1; }
-  $call "$2" aether.invites.code_import "{\"code\":\"$code\"}" \
+  call "$2" aether.invites.code_import "$(python3 -c 'import json,sys; print(json.dumps(dict(code=sys.argv[1])))' "$code")" \
     | sed -n 's/.*"agent":"\([^"]*\)".*/\1/p'
 }
 
 alice_id="$(endpoint alice /opt/data/logs/demo/node.log)"
-bob_id="$(endpoint bob /root/.openclaw/logs/demo/node.log)"
+bob_id="$(endpoint bob /home/node/.openclaw/logs/demo/node.log)"
 alice_on_bob="$(invite alice bob "$bob_id")"
 bob_on_alice="$(invite bob alice "$alice_id")"
 [ -n "$alice_on_bob" ] && [ -n "$bob_on_alice" ] || { echo "connect: an import failed" >&2; exit 1; }

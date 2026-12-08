@@ -11,7 +11,8 @@ defmodule AetherHub.OwnerLinks do
 
   import Ecto.Query
 
-  alias AetherHub.{Account, Blocks, Clock, Names, OwnerLink, Protocol, Repo, Signed}
+  alias AetherHub.{Account, Accounts, Blocks, Clock, Names, OwnerLink, Protocol}
+  alias AetherHub.{RateLimit, ReadRepo, Repo, Signed}
 
   @max_seconds Protocol.limit(:owner_link_max_days) * 86_400
   @claim_seconds Protocol.limit(:owner_claim_seconds)
@@ -26,24 +27,39 @@ defmodule AetherHub.OwnerLinks do
   confirm again.
   """
   def claim(
-        %Account{} = me,
+        %Account{kind: @personal, endpoint: endpoint},
         %{"service" => service, "expiresAt" => expires_at, "signature" => signature} = body
       )
       when map_size(body) == 3 and is_binary(service) and is_integer(expires_at) and
              is_binary(signature) do
     now = Clock.now()
+    message = Signed.owner_claim_message(endpoint, service, expires_at)
 
+    if expires_at > now and expires_at <= now + @max_seconds and
+         Signed.valid?(endpoint, message, signature) do
+      case RateLimit.hit(:owner_claim, endpoint) do
+        :ok -> claim_in_write(endpoint, service, expires_at, signature, now)
+        :rate_limited -> {:error, :rate_limited}
+      end
+    else
+      {:error, :invalid}
+    end
+  end
+
+  def claim(
+        %Account{kind: @service},
+        %{"service" => service, "expiresAt" => expires_at, "signature" => signature} = body
+      )
+      when map_size(body) == 3 and is_binary(service) and is_integer(expires_at) and
+             is_binary(signature),
+      do: {:error, :forbidden}
+
+  def claim(%Account{}, _body), do: {:error, :invalid}
+
+  defp claim_in_write(endpoint, service, expires_at, signature, now) do
     Repo.atomic(fn ->
-      if me.kind != @personal, do: Repo.rollback(:forbidden)
-
+      me = Accounts.in_write!(endpoint)
       target = Repo.ok!(Names.find(service, @service))
-
-      message = Signed.owner_claim_message(me.endpoint, service, expires_at)
-
-      unless expires_at > now and expires_at <= now + @max_seconds and
-               Signed.valid?(me.endpoint, message, signature),
-             do: Repo.rollback(:invalid)
-
       within_limits!(me.endpoint, target.endpoint)
 
       Repo.delete_all(
@@ -65,8 +81,6 @@ defmodule AetherHub.OwnerLinks do
     end)
   end
 
-  def claim(%Account{}, _body), do: {:error, :invalid}
-
   # Counts the live rows only, as the reads do: an expired row that the
   # sweeper has not removed yet counts for nothing.
   defp within_limits!(personal, service) do
@@ -82,9 +96,11 @@ defmodule AetherHub.OwnerLinks do
   end
 
   @doc "The service agent `account` confirms the claim `id` with the signature in `body`."
-  def confirm(%Account{endpoint: endpoint} = service, id, %{"signature" => signature} = body)
+  def confirm(%Account{endpoint: endpoint}, id, %{"signature" => signature} = body)
       when map_size(body) == 1 and is_binary(signature) do
     Repo.atomic(fn ->
+      service = Accounts.in_write!(endpoint)
+
       link =
         Repo.one(from l in seen_by(endpoint), where: l.id == ^id) || Repo.rollback(:not_found)
 
@@ -93,10 +109,10 @@ defmodule AetherHub.OwnerLinks do
 
       message = Signed.owner_confirm_message(endpoint, link.personal_endpoint, link.expires_at)
       unless Signed.valid?(endpoint, message, signature), do: Repo.rollback(:invalid)
-      if active_owner(endpoint), do: Repo.rollback(:limit)
+      if active_owners([endpoint], Repo)[endpoint], do: Repo.rollback(:limit)
 
+      personal = Repo.get(Account, link.personal_endpoint) || Repo.rollback(:not_found)
       link = link |> Ecto.Changeset.change(confirm_signature: signature) |> Repo.update!()
-      personal = Repo.get!(Account, link.personal_endpoint)
       json(link, Account.full_name(service), Account.full_name(personal), endpoint)
     end)
   end
@@ -114,7 +130,7 @@ defmodule AetherHub.OwnerLinks do
         order_by: [asc: l.created_at, asc: l.id],
         select: {l, s, p}
       )
-      |> Repo.all()
+      |> ReadRepo.all()
       |> Enum.map(fn {link, service, personal} ->
         json(link, Account.full_name(service), Account.full_name(personal), endpoint)
       end)
@@ -125,7 +141,7 @@ defmodule AetherHub.OwnerLinks do
   @doc "Either side removes the link `id`."
   def delete(%Account{endpoint: endpoint}, id) do
     {count, _} =
-      Repo.delete_all(from l in OwnerLink, where: l.id == ^id, where: ^sides(endpoint))
+      Repo.delete_all(from l in seen_by(endpoint), where: l.id == ^id)
 
     if count > 0, do: :ok, else: {:error, :not_found}
   end
@@ -158,9 +174,11 @@ defmodule AetherHub.OwnerLinks do
   as a map from the service endpoint, in one query. A service without an
   active owner is not a key.
   """
-  def active_owners([]), do: %{}
+  def active_owners(services), do: active_owners(services, ReadRepo)
 
-  def active_owners(services) when is_list(services) do
+  defp active_owners([], _repo), do: %{}
+
+  defp active_owners(services, repo) do
     from(l in live(),
       join: p in Account,
       on: p.endpoint == l.personal_endpoint,
@@ -168,7 +186,7 @@ defmodule AetherHub.OwnerLinks do
       order_by: [asc: l.created_at, asc: l.id],
       select: {l.service_endpoint, p.name, p.number}
     )
-    |> Repo.all()
+    |> repo.all()
     # A service has at most one active owner; the oldest link wins if a bad
     # row ever gives it two.
     |> Enum.reduce(%{}, fn {service, name, number}, owners ->

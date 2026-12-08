@@ -1,6 +1,6 @@
 #!/bin/sh
 # Alice: the Aether node with the connected adapter, and the Hermes gateway
-# with the aether plugin. The node's admin page is forwarded to port 8441.
+# with the aether plugin. The admin page stays on loopback.
 #
 # By default the model is the mock at $MOCK_MODEL_URL. With
 # OPENROUTER_API_KEY and DEMO_MODEL set, an OpenRouter model answers.
@@ -58,14 +58,13 @@ CONFIG
 
 rm -rf /opt/data/plugins/aether
 cp -r /opt/aether-plugin /opt/data/plugins/aether
-# The node page is https://127.0.0.1:8441/ on the host.
+# Start the node on the container loopback.
 start_node "$data_dir" 8441 alice "$logs/node.log"
 
 # The Hermes web dashboard. It listens on 127.0.0.1, where it needs no
-# login. The forward makes it http://127.0.0.1:9119/ on the host.
+# login. Keep it on the container loopback.
 hermes dashboard --host 127.0.0.1 --port 9119 --no-open --skip-build \
   >"$logs/dashboard.log" 2>&1 &
-forward 9119
 
 # The plugin connects to agent.sock and tries again every 2 seconds, so the
 # gateway may start before the node has made the socket.

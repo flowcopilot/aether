@@ -7,8 +7,9 @@
 
 use aether_core::time::now;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     pin::Pin,
@@ -16,10 +17,13 @@ use std::{
     time::Duration,
 };
 
-use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
+use governor::{DefaultDirectRateLimiter, DefaultKeyedRateLimiter, Quota, RateLimiter};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
-    jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm},
+    jwk::{
+        AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations,
+        PublicKeyUse,
+    },
 };
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde::Deserialize;
@@ -34,6 +38,15 @@ const CACHE_SECONDS: i64 = 5 * 60;
 /// `kid` cannot make the node fetch on every request.
 const REFETCH_SECONDS: i64 = 30;
 const MAX_CACHED_ISSUERS: usize = 1024;
+const MAX_HOST_ISSUERS: usize = 16;
+const MAX_TOKEN_BYTES: usize = 8 * 1024;
+const MAX_ISSUER_BYTES: usize = 2 * 1024;
+
+pub(super) fn issuer_host(issuer: &str) -> Option<String> {
+    Some(
+        Url::parse(issuer).ok()?.host_str()?.trim_end_matches('.').to_ascii_lowercase(),
+    )
+}
 /// The clock skew §3.2 allows.
 const SKEW_SECONDS: i64 = 30;
 /// The longest lifetime §3.2 allows.
@@ -133,13 +146,12 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 
 const fn is_public_v6(ip: Ipv6Addr) -> bool {
     let [first, second, ..] = ip.segments();
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || (first & 0xfe00) == 0xfc00
-        || (first & 0xffc0) == 0xfe80
-        || (first == 0x2001 && second == 0x0db8)
-        || (first == 0x0064 && second == 0xff9b))
+    // Global unicast, minus IETF protocol assignments, documentation and
+    // 6to4. IPv4-mapped addresses have already gone through the IPv4 checks.
+    (first & 0xe000) == 0x2000
+        && !(first == 0x2001 && (second <= 0x01ff || second == 0x0db8))
+        && first != 0x2002
+        && (first & 0xfff0) != 0x3ff0
 }
 
 /// Resolves names and drops every address that is not public, so a name
@@ -217,7 +229,7 @@ impl HttpJwksSource {
 
 #[derive(Deserialize)]
 struct Discovery {
-    issuer: Option<String>,
+    issuer: String,
     jwks_uri: String,
 }
 
@@ -227,6 +239,10 @@ impl JwksSource for HttpJwksSource {
         issuer: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<JwkSet, JwksError>> + Send + 'a>> {
         Box::pin(async move {
+            let url = Url::parse(issuer).map_err(|_| JwksError::Url)?;
+            if !self.policy.allows(&url) || url.query().is_some() {
+                return Err(JwksError::Url);
+            }
             let base = issuer.trim_end_matches('/');
             let discovery_url =
                 Url::parse(&format!("{base}/.well-known/openid-configuration"))
@@ -236,7 +252,7 @@ impl JwksSource for HttpJwksSource {
                     let discovery: Discovery = serde_json::from_slice(&body)
                         .map_err(|_| JwksError::Invalid)?;
                     // OIDC Discovery §4.3: the document names its own issuer.
-                    if discovery.issuer.is_some_and(|named| named != issuer) {
+                    if discovery.issuer != issuer {
                         return Err(JwksError::Invalid);
                     }
                     Url::parse(&discovery.jwks_uri).map_err(|_| JwksError::Url)?
@@ -251,8 +267,24 @@ impl JwksSource for HttpJwksSource {
 }
 
 struct CachedKeys {
+    host: String,
     keys: JwkSet,
     fetched_at: i64,
+}
+
+/// Deduplicates requests for the same issuer while a fetch is in progress.
+/// Cold and authenticated refreshes use separate keys.
+type FetchKey = (String, bool);
+
+struct FetchAttempt<'a> {
+    requests: &'a Mutex<HashSet<FetchKey>>,
+    key: FetchKey,
+}
+
+impl Drop for FetchAttempt<'_> {
+    fn drop(&mut self) {
+        self.requests.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
+    }
 }
 
 /// Verifies personal-agent JWTs.
@@ -261,12 +293,13 @@ pub struct PaVerifier {
     policy: UrlPolicy,
     source: Arc<dyn JwksSource>,
     cache: Mutex<HashMap<String, CachedKeys>>,
-    fetches: DefaultDirectRateLimiter,
-}
-
-#[derive(Deserialize)]
-struct UnverifiedIssuer {
-    iss: String,
+    pending: Mutex<HashSet<FetchKey>>,
+    cold_fetches: DefaultDirectRateLimiter,
+    known_fetches: DefaultDirectRateLimiter,
+    cold_hosts: DefaultKeyedRateLimiter<u64>,
+    host_hash: RandomState,
+    cold_slots: tokio::sync::Semaphore,
+    known_slots: tokio::sync::Semaphore,
 }
 
 #[derive(Deserialize)]
@@ -274,13 +307,12 @@ struct PaClaims {
     /// `iss` and `aud` are typed as one string so that a list is refused:
     /// `Validation` accepts a list that holds the expected value. It
     /// checks the value itself.
-    #[expect(dead_code, reason = "deserialized only to refuse a list")]
     iss: String,
     sub: String,
-    #[expect(dead_code, reason = "deserialized only to refuse a list")]
     aud: String,
     iat: i64,
     exp: i64,
+    nbf: Option<i64>,
 }
 
 impl PaVerifier {
@@ -300,7 +332,17 @@ impl PaVerifier {
             policy,
             source,
             cache: Mutex::new(HashMap::new()),
-            fetches: RateLimiter::direct(quota),
+            pending: Mutex::new(HashSet::new()),
+            cold_fetches: RateLimiter::direct(quota),
+            known_fetches: RateLimiter::direct(quota),
+            cold_hosts: RateLimiter::keyed(
+                Quota::with_period(Duration::from_secs(2))
+                    .unwrap_or(quota)
+                    .allow_burst(NonZeroU32::MIN.saturating_add(1)),
+            ),
+            host_hash: RandomState::new(),
+            cold_slots: tokio::sync::Semaphore::new(8),
+            known_slots: tokio::sync::Semaphore::new(8),
         }
     }
 
@@ -308,77 +350,133 @@ impl PaVerifier {
     /// which the caller answers with `401` (§3.4).
     pub async fn verify(&self, authorization: Option<&str>) -> Option<PaIdentity> {
         let token = bearer(authorization?)?;
+        if token.len() > MAX_TOKEN_BYTES {
+            return None;
+        }
         let header = jsonwebtoken::decode_header(token).ok()?;
         if !matches!(header.alg, Algorithm::ES256 | Algorithm::RS256) {
             return None;
         }
-        let issuer =
-            jsonwebtoken::dangerous::insecure_decode_claims::<UnverifiedIssuer>(token)
-                .ok()?
-                .iss;
-        if !self.policy.allows(&Url::parse(&issuer).ok()?) {
-            return None;
-        }
-        let now = now();
-        let mut keys = self.keys(&issuer, now, false).await?;
-        let mut key = select_key(&keys, header.kid.as_deref(), header.alg);
-        if key.is_none() && header.kid.is_some() {
-            keys = self.keys(&issuer, now, true).await?;
-            key = select_key(&keys, header.kid.as_deref(), header.alg);
-        }
-        let key = key?;
-        let mut validation = Validation::new(header.alg);
-        validation.set_issuer(&[&issuer]);
-        validation.set_audience(&[&self.audience]);
-        validation.set_required_spec_claims(&["iss", "sub", "aud", "iat", "exp"]);
-        validation.leeway = SKEW_SECONDS.unsigned_abs();
         let claims =
-            jsonwebtoken::decode::<PaClaims>(token, &key, &validation).ok()?.claims;
-        // `validation` already required `iss` and `aud` and matched them.
-        let lifetime = claims.exp.checked_sub(claims.iat)?;
-        if claims.iat > now.saturating_add(SKEW_SECONDS)
-            || !(0..=MAX_LIFETIME_SECONDS).contains(&lifetime)
-            || claims.sub.is_empty()
-        {
+            jsonwebtoken::dangerous::insecure_decode_claims::<PaClaims>(token).ok()?;
+        let now = now();
+        if claims.iss.len() > MAX_ISSUER_BYTES || !self.valid_claims(&claims, now) {
             return None;
         }
-        Some(PaIdentity { issuer, subject: claims.sub })
-    }
-
-    /// The issuer's keys: cached, or fetched when the cache is cold or
-    /// stale, or when `refetch` asks and the last fetch is old enough.
-    async fn keys(&self, issuer: &str, now: i64, refetch: bool) -> Option<JwkSet> {
+        let issuer = &claims.iss;
+        let url = Url::parse(issuer).ok()?;
+        if !self.policy.allows(&url) || url.query().is_some() {
+            return None;
+        }
+        let host = issuer_host(issuer)?;
         let cached = {
             let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
             cache.get(issuer).map(|entry| (entry.keys.clone(), entry.fetched_at))
         };
         if let Some((keys, fetched_at)) = &cached {
             let age = now.saturating_sub(*fetched_at);
-            if age < CACHE_SECONDS && (!refetch || age < REFETCH_SECONDS) {
-                return if refetch { None } else { Some(keys.clone()) };
+            if age < CACHE_SECONDS {
+                if let Some(key) = select_key(keys, header.kid.as_deref(), header.alg) {
+                    return self.verify_token(token, &key, header.alg, issuer, now);
+                }
+                if header.kid.is_none() || age < REFETCH_SECONDS {
+                    return None;
+                }
             }
         }
-        if self.fetches.check().is_err() {
+        // Unverified requests cannot consume the refresh capacity of an
+        // established issuer. A host shares one cold quota across all paths.
+        let known = cached.as_ref().is_some_and(|(keys, _)| {
+            select_key(keys, header.kid.as_deref(), header.alg)
+                .and_then(|key| self.verify_token(token, &key, header.alg, issuer, now))
+                .is_some()
+        });
+        let key = (issuer.clone(), known);
+        if !self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone())
+        {
             return None;
         }
+        let _attempt = FetchAttempt { requests: &self.pending, key };
+        let _slot = if known {
+            self.known_fetches.check().ok()?;
+            self.known_slots.try_acquire().ok()?
+        } else {
+            self.cold_slots.try_acquire().ok()?
+        };
+        if !known {
+            // A fixed number of buckets bounds the keyed state even when
+            // the request names an issuer that has never been seen.
+            let bucket = self.host_hash.hash_one(&host) % 4096;
+            self.cold_hosts.check_key(&bucket).ok()?;
+            self.cold_fetches.check().ok()?;
+        }
         let keys = self.source.fetch(issuer).await.ok()?;
-        self.remember(issuer, keys.clone(), now);
-        Some(keys)
+        let key = select_key(&keys, header.kid.as_deref(), header.alg)?;
+        let identity = self.verify_token(token, &key, header.alg, issuer, now)?;
+        self.remember(issuer, host, keys, now);
+        Some(identity)
     }
 
-    /// Caches `keys`, dropping the oldest issuer when the cache is full.
-    fn remember(&self, issuer: &str, keys: JwkSet, now: i64) {
+    fn valid_claims(&self, claims: &PaClaims, now: i64) -> bool {
+        claims.aud == self.audience
+            && !claims.sub.is_empty()
+            && claims.iat <= now.saturating_add(SKEW_SECONDS)
+            && claims.exp >= now.saturating_sub(SKEW_SECONDS)
+            && claims.nbf.is_none_or(|nbf| nbf <= now.saturating_add(SKEW_SECONDS))
+            && claims
+                .exp
+                .checked_sub(claims.iat)
+                .is_some_and(|lifetime| (0..=MAX_LIFETIME_SECONDS).contains(&lifetime))
+    }
+
+    fn verify_token(
+        &self,
+        token: &str,
+        key: &DecodingKey,
+        alg: Algorithm,
+        issuer: &str,
+        now: i64,
+    ) -> Option<PaIdentity> {
+        let mut validation = Validation::new(alg);
+        validation.set_issuer(&[issuer]);
+        validation.set_audience(&[&self.audience]);
+        validation.set_required_spec_claims(&["iss", "sub", "aud", "iat", "exp"]);
+        validation.leeway = SKEW_SECONDS.unsigned_abs();
+        validation.validate_nbf = true;
+        let claims =
+            jsonwebtoken::decode::<PaClaims>(token, key, &validation).ok()?.claims;
+        self.valid_claims(&claims, now)
+            .then_some(PaIdentity { issuer: claims.iss, subject: claims.sub })
+    }
+
+    pub(super) fn maintain(&self) {
+        self.cold_hosts.retain_recent();
+    }
+
+    /// Retains only keys that authenticated a caller. A host that names
+    /// many issuers can evict only its own keys once its share is full.
+    fn remember(&self, issuer: &str, host: String, keys: JwkSet, now: i64) {
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.len() >= MAX_CACHED_ISSUERS && !cache.contains_key(issuer) {
-            let oldest = cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.fetched_at)
-                .map(|(issuer, _)| issuer.clone());
-            if let Some(oldest) = oldest {
-                cache.remove(&oldest);
+        if !cache.contains_key(issuer) {
+            let from_host = cache.values().filter(|entry| entry.host == host).count();
+            if from_host >= MAX_HOST_ISSUERS || cache.len() >= MAX_CACHED_ISSUERS {
+                let oldest = cache
+                    .iter()
+                    .filter(|(_, entry)| {
+                        from_host < MAX_HOST_ISSUERS || entry.host == host
+                    })
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(issuer, _)| issuer.clone());
+                if let Some(oldest) = oldest {
+                    cache.remove(&oldest);
+                }
             }
         }
-        cache.insert(issuer.to_owned(), CachedKeys { keys, fetched_at: now });
+        cache.insert(issuer.to_owned(), CachedKeys { host, keys, fetched_at: now });
     }
 }
 
@@ -406,14 +504,24 @@ fn select_key(keys: &JwkSet, kid: Option<&str>, alg: Algorithm) -> Option<Decodi
                     | (KeyAlgorithm::RS256, Algorithm::RS256)
             )
         });
-        family && named
+        let permits_signatures = jwk
+            .common
+            .public_key_use
+            .as_ref()
+            .is_none_or(|usage| *usage == PublicKeyUse::Signature)
+            && jwk
+                .common
+                .key_operations
+                .as_ref()
+                .is_none_or(|ops| ops.contains(&KeyOperations::Verify));
+        family && named && permits_signatures
     };
     let mut candidates =
         keys.keys.iter().filter(fits).filter(|jwk| {
             kid.is_none_or(|kid| jwk.common.key_id.as_deref() == Some(kid))
         });
     let key = candidates.next()?;
-    if kid.is_none() && candidates.next().is_some() {
+    if candidates.next().is_some() {
         return None;
     }
     DecodingKey::from_jwk(key).ok()
@@ -612,6 +720,18 @@ pub mod tests {
                 })))),
             ),
             (
+                "not yet valid",
+                Some(bearer(&agent.token(&claims(&|c| {
+                    c["nbf"] = (now + 60).into();
+                })))),
+            ),
+            (
+                "issuer query",
+                Some(bearer(&agent.token(&claims(&|c| {
+                    c["iss"] = "https://pa.example?unexpected=value".into();
+                })))),
+            ),
+            (
                 "lives too long",
                 Some(bearer(&agent.token(&claims(&|c| c["exp"] = (now + 301).into())))),
             ),
@@ -720,6 +840,12 @@ pub mod tests {
             "2001:db8::1",
             "::ffff:127.0.0.1",
             "64:ff9b::1",
+            "fec0::1",
+            "::10.0.0.1",
+            "2002::1",
+            "2001::1",
+            "100::1",
+            "2001:2::1",
         ] {
             let ip: IpAddr = address.parse().expect("address must parse");
             assert!(!is_public(ip), "{address}");

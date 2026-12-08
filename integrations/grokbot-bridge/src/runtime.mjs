@@ -1,7 +1,9 @@
 import net from 'node:net';
 import path from 'node:path';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { contract } from './node-link.mjs';
 import { MAX_REQUEST_BYTES, OPERATIONS, forwardOperations, publicError } from './server.mjs';
 
 // One bridge owns the local node: it holds `runtime.lock`, runs the node and
@@ -10,10 +12,12 @@ import { MAX_REQUEST_BYTES, OPERATIONS, forwardOperations, publicError } from '.
 // calls to the owner instead of starting a second node.
 
 export const UNAVAILABLE = 'Bridge is not connected to its node runtime yet; retry shortly';
-const OWNER = 'owner.json';
-// An owner writes owner.json right after making the lock. A lock still without
-// one after this long was left by a bridge that stopped in between.
+const LEGACY_OWNER = 'owner.json';
+const OWNER_FILE = /^owner-[0-9a-f-]{36}\.json$/;
+// Older versions made an empty lock directory before writing the owner. Allow
+// a short time for that record to appear before removing an empty directory.
 const OWNERLESS_MS = 2000;
+const MAX_REPLY_BYTES = contract.max_line_bytes + 4096;
 
 export function alive(pid) {
   try { process.kill(pid, 0); return true; }
@@ -22,16 +26,25 @@ export function alive(pid) {
 
 function readOwner(lock) {
   try {
-    const owner = JSON.parse(readFileSync(path.join(lock, OWNER), 'utf8'));
-    return Number.isInteger(owner?.pid) && owner.pid > 0 ? owner : undefined;
-  } catch { return undefined; }
+    const name = readdirSync(lock).find(file => OWNER_FILE.test(file) || file === LEGACY_OWNER);
+    if (!name) return undefined;
+    const file = path.join(lock, name);
+    const owner = JSON.parse(readFileSync(file, 'utf8'));
+    if (!Number.isInteger(owner?.pid) || owner.pid <= 0) throw new Error('Invalid runtime lock owner');
+    return { pid: owner.pid, node: owner.node, file };
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  }
 }
 
-function writeOwner(lock, owner) {
-  const file = path.join(lock, OWNER);
+function writeOwner(file, owner) {
   // Rename so a reader never sees a half-written file.
-  writeFileSync(`${file}.tmp`, JSON.stringify(owner), { mode: 0o600 });
-  renameSync(`${file}.tmp`, file);
+  const temp = `${file}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(owner), { mode: 0o600 });
+    renameSync(temp, file);
+  } finally { rmSync(temp, { force: true }); }
 }
 
 // Whether `pid` is still the node a stopped bridge started. On Linux its
@@ -65,47 +78,69 @@ async function stopOrphanNode(pid, dataDir) {
   }
 }
 
-// Removes a lock whose owner process is gone, or that never recorded one
-// (`stale` is then empty). The lock is renamed first and
-// checked again, so two bridges taking over at once cannot remove the lock
-// the faster one has just made.
 async function takeOver(lock, stale, dataDir) {
-  await stopOrphanNode(stale.node, dataDir);
-  const moved = `${lock}.stale-${process.pid}`;
-  try { renameSync(lock, moved); } catch { return; }
-  if (readOwner(moved)?.pid === stale.pid) { rmSync(moved, { recursive: true, force: true }); return; }
-  try { renameSync(moved, lock); } catch {}
+  if (stale) {
+    await stopOrphanNode(stale.node, dataDir);
+    // Only the observed record can be removed. A new owner's record has a
+    // different name, so a delayed contender cannot remove its directory.
+    rmSync(stale.file, { force: true });
+  }
+  try { rmdirSync(lock); return true; }
+  catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+    return error.code === 'ENOENT';
+  }
+}
+
+function privateDirectory(directory) {
+  const stat = lstatSync(directory);
+  if (!stat.isDirectory() || stat.uid !== process.geteuid() || (stat.mode & 0o077) !== 0) {
+    throw new Error('The bridge state directory must be owned by this user with mode 0700');
+  }
+}
+
+function publishOwner(lock) {
+  const stage = mkdtempSync(`${lock}.`);
+  const name = `owner-${randomUUID()}.json`;
+  try {
+    writeOwner(path.join(stage, name), { pid: process.pid });
+    // POSIX rename can replace an empty directory, never a live nonempty one.
+    renameSync(stage, lock);
+    return path.join(lock, name);
+  } catch (error) {
+    if (!['EEXIST', 'ENOTEMPTY'].includes(error.code)) throw error;
+    return undefined;
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 /**
  * Becomes the node owner or a proxy to the bridge that already is.
- * Owner: `{ role: 'owner', serve, recordNode, release }`.
+ * Owner: `{ role: 'owner', serve, stopServing, recordNode, release }`.
  * Proxy: `{ role: 'proxy', executor }`; `executor.closed` settles when the owner goes away.
  */
 export async function acquireRuntime({ stateDir, dataDir, waitMs = 10_000, signal }) {
+  privateDirectory(stateDir);
   const lock = path.join(stateDir, 'runtime.lock');
   const socketPath = path.join(stateDir, 'bridge.sock');
   const deadline = Date.now() + waitMs;
   for (;;) {
     signal?.throwIfAborted();
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-      writeOwner(lock, { pid: process.pid });
-      return ownerLease(lock, socketPath);
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
     const owner = readOwner(lock);
-    if (owner ? !alive(owner.pid) : abandoned(lock)) {
-      await takeOver(lock, owner ?? {}, dataDir);
+    const stale = owner ? !alive(owner.pid) : abandoned(lock);
+    if (stale && await takeOver(lock, owner, dataDir)) continue;
+    if (!owner && !stale && !exists(lock)) {
+      const file = publishOwner(lock);
+      if (file) return ownerLease(lock, file, socketPath);
       continue;
     }
-    if (owner) {
+    if (owner && !stale) {
       const executor = await connectExecutor(socketPath).catch(() => undefined);
       if (executor) return { role: 'proxy', executor };
     }
     if (Date.now() >= deadline) {
-      throw new Error(owner
+      throw new Error(owner && !stale
         ? `Bridge process ${owner.pid} holds grokbot-bridge/runtime.lock but does not answer; stop it and its Aether node, then restart the connector`
         : 'Node runtime is locked by a bridge that did not record its process; stop any prior bridge and node before removing grokbot-bridge/runtime.lock');
     }
@@ -114,41 +149,88 @@ export async function acquireRuntime({ stateDir, dataDir, waitMs = 10_000, signa
   }
 }
 
-function ownerLease(lock, socketPath) {
+function exists(lock) {
+  try { statSync(lock); return true; }
+  catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function ownerLease(lock, file, socketPath) {
   let released = false;
+  let stopping = false;
+  let closed = false;
   let server;
-  return {
+  let opening;
+  let closing = false;
+  const finishRelease = () => {
+    if (!released || opening || closing || closed) return;
+    closed = true;
+    // The socket goes before the lock: a new owner listens only after taking the lock.
+    rmSync(socketPath, { force: true });
+    rmSync(file, { force: true });
+    try { rmdirSync(lock); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  };
+  const lease = {
     role: 'owner',
-    recordNode(pid) { if (!released) writeOwner(lock, { pid: process.pid, node: pid }); },
+    recordNode(pid) { if (!released) writeOwner(file, { pid: process.pid, node: pid }); },
     async serve(executor, onClients) {
-      server = await serveExecutor(socketPath, executor, onClients);
-      return server;
+      if (stopping) return;
+      opening = serveExecutor(socketPath, executor, onClients);
+      try { server = await opening; }
+      finally {
+        opening = undefined;
+        if (stopping) lease.stopServing();
+        finishRelease();
+      }
+    },
+    stopServing() {
+      stopping = true;
+      if (server) {
+        const closing = server;
+        server = undefined;
+        closeServer(closing);
+      }
     },
     release() {
       if (released) return;
       released = true;
-      server?.close();
-      // The socket goes before the lock: a new owner listens only after taking the lock.
-      rmSync(socketPath, { force: true });
-      rmSync(lock, { recursive: true, force: true });
+      lease.stopServing();
+      finishRelease();
     },
   };
+  const closeServer = server => {
+    closing = true;
+    server.close(() => {
+      closing = false;
+      finishRelease();
+    });
+  };
+  return lease;
 }
 
-function lines(socket, receive) {
-  let buffer = '';
-  socket.setEncoding('utf8');
+function lines(socket, maxBytes, receive) {
+  let parts = [];
+  let size = 0;
   socket.on('data', chunk => {
-    buffer += chunk;
-    let end;
-    while ((end = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, end);
-      buffer = buffer.slice(end + 1);
+    let start = 0;
+    while (start < chunk.length) {
+      const end = chunk.indexOf(10, start);
+      const part = chunk.subarray(start, end === -1 ? chunk.length : end);
+      size += part.length;
+      if (size >= maxBytes) { socket.destroy(); return; }
+      parts.push(part);
+      if (end === -1) return;
       let message;
-      try { message = JSON.parse(line); } catch { socket.destroy(); return; }
+      try { message = JSON.parse(Buffer.concat(parts, size).toString('utf8')); }
+      catch { socket.destroy(); return; }
+      parts = [];
+      size = 0;
+      start = end + 1;
       receive(message);
     }
-    if (buffer.length > MAX_REQUEST_BYTES) socket.destroy();
   });
   socket.on('error', () => {});
 }
@@ -163,24 +245,34 @@ async function answer(executor, request) {
 }
 
 export async function serveExecutor(socketPath, executor, onClients = () => {}) {
+  privateDirectory(path.dirname(socketPath));
   rmSync(socketPath, { force: true });
   const clients = new Set();
   const server = net.createServer(socket => {
     clients.add(socket);
     onClients(clients.size);
-    lines(socket, request => {
+    lines(socket, MAX_REQUEST_BYTES, request => {
       void answer(executor, request).then(reply => {
-        if (!socket.destroyed) socket.write(JSON.stringify(reply) + '\n');
-      });
+        if (socket.destroyed) return;
+        const line = JSON.stringify(reply) + '\n';
+        socket.write(Buffer.byteLength(line) <= MAX_REPLY_BYTES ? line :
+          JSON.stringify({ id: reply.id, error: 'Bridge reply is too large' }) + '\n');
+      }).catch(() => socket.destroy());
     });
     socket.on('close', () => { clients.delete(socket); onClients(clients.size); });
   });
-  server.listen(socketPath);
-  await new Promise((resolve, reject) => {
-    server.once('listening', resolve);
-    server.once('error', reject);
-  });
-  chmodSync(socketPath, 0o600);
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('listening', resolve);
+      server.once('error', reject);
+      server.listen(socketPath);
+    });
+    // The private parent already prevents other users from connecting.
+    chmodSync(socketPath, 0o600);
+  } catch (error) {
+    await new Promise(resolve => server.close(resolve));
+    throw error;
+  }
   const close = server.close.bind(server);
   server.close = callback => {
     for (const socket of clients) socket.destroy();
@@ -202,7 +294,7 @@ function remoteExecutor(socket) {
   let next = 0;
   let closed;
   const done = new Promise(resolve => { closed = resolve; });
-  lines(socket, reply => {
+  lines(socket, MAX_REPLY_BYTES, reply => {
     const call = waiting.get(reply?.id);
     if (!call) return;
     waiting.delete(reply.id);
@@ -217,8 +309,13 @@ function remoteExecutor(socket) {
   const call = (method, params) => new Promise((resolve, reject) => {
     if (socket.destroyed) { reject(new Error(UNAVAILABLE)); return; }
     next += 1;
+    const line = JSON.stringify({ id: next, method, params }) + '\n';
+    if (Buffer.byteLength(line) > MAX_REQUEST_BYTES) {
+      reject(new Error('Bridge request is too large'));
+      return;
+    }
     waiting.set(next, { resolve, reject });
-    socket.write(JSON.stringify({ id: next, method, params }) + '\n');
+    socket.write(line);
   });
   const params = (method, args) => OPERATIONS[method].length
     ? Object.fromEntries(OPERATIONS[method].map((name, index) => [name, args[index]]))
