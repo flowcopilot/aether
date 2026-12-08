@@ -18,8 +18,9 @@ use topcoat::{
 };
 
 use super::{
-    AdminConfirmations, Managed, Page, administration, ensure_admin_session,
+    AdminConfirmations, Managed, Page, administration,
     layout::{Tab, node_header, page_data_dir},
+    require_admin_session,
     shared::IdForm,
 };
 use crate::{
@@ -47,7 +48,7 @@ pub(super) async fn dashboard(
     cx: &Cx,
     #[default] policy_saved: bool,
 ) -> TopcoatResult<impl View> {
-    ensure_admin_session(cx).await?;
+    require_admin_session(cx).await?;
     let Page(page) = app_context::<Page>(cx);
     let data_dir = page_data_dir(cx);
     let policy = data_dir
@@ -123,15 +124,17 @@ pub(super) async fn dashboard(
                     <p class="text-muted-foreground">"No changes need confirmation."</p>
                 } else {
                     <ul class="flex flex-col gap-2">
-                        for entry in &tokens {
+                        for (token, detail) in &tokens {
                             <li class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-warning/40 bg-warning/5 px-5 py-4">
                                 <div class="flex flex-col gap-0.5">
                                     <p class="font-semibold">"Local change"</p>
-                                    <p class="text-sm text-muted-foreground">"Review and confirm this change."</p>
+                                    <p class="break-all text-sm text-muted-foreground">
+                                        (detail.as_deref().unwrap_or("Review and confirm this change."))
+                                    </p>
                                 </div>
                                 post_button(
                                     action: "/confirm",
-                                    fields: vec![("id", entry.clone())],
+                                    fields: vec![("id", token.clone())],
                                     variant: ButtonVariant::Primary,
                                     "Confirm change"
                                 )
@@ -304,8 +307,14 @@ pub(super) async fn confirm(
     Form(form): Form<IdForm>,
 ) -> TopcoatResult<impl View> {
     super::require_admin_session(cx).await?;
-    let confirmed = app_context::<Arc<AdminConfirmations>>(cx)
-        .confirm(&form.id, |id| administration(cx).confirm_ui(id));
+    let confirmations = Arc::clone(app_context::<Arc<AdminConfirmations>>(cx));
+    let administration = app_context::<crate::admin::SharedAdministration>(cx).clone();
+    let confirmed = tokio::task::spawn_blocking(move || {
+        confirmations
+            .confirm(&form.id, |id| crate::admin::confirm_shared(&administration, id))
+    })
+    .await
+    .map_err(internal_server_error)?;
     if !matches!(confirmed, Some(Ok(()))) {
         return Err(bad_request("this change is no longer available").into());
     }
@@ -389,9 +398,10 @@ mod tests {
             .reset(vec![crate::admin::PendingChange {
                 id: "workspace".to_owned(),
                 kind: "workspace".to_owned(),
+                detail: None,
             }])
             .expect("tokens must issue");
-        let [token] = tokens.as_slice() else { panic!("one token must issue") };
+        let [(token, _)] = tokens.as_slice() else { panic!("one token must issue") };
         assert_eq!(confirmations.confirm(token, |_| Err("store")), Some(Err("store")));
         let mut confirmed = Vec::new();
         let result = confirmations.confirm(token, |id| {

@@ -167,7 +167,8 @@ An imported invitation must belong to the endpoint key in `~/.aether/host`.
   the answer (`status: "answered"`, the text in `untrusted.answer`), an error
   (`failed` or `not_delivered`, with a reason), or `status: "waiting"` with the
   task ID. Use `aether.inbox.read` for the answer. `aether.task.cancel` stops a
-  task that this node runs for someone else, not one you sent.
+  task that this node runs for someone else, not one you sent. It is not
+  available in caller-only mode.
   The result also has the same JSON in `structuredContent`, described by the
   tool's `outputSchema`. The text block stays for clients that read only text.
 - With the Tasks extension, declare it in per-request client capabilities. Then

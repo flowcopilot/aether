@@ -16,7 +16,7 @@ use topcoat::{
     view::{View, attributes, component, view},
 };
 
-use super::{Pact, ensure_admin_session, require_admin_session};
+use super::{Pact, require_admin_session};
 use crate::{
     admin::SharedAdministration,
     admin_components::{ALERT, CHECK, CLOCK, CROSS, app_header, page_title},
@@ -40,7 +40,7 @@ struct ConsentQuery {
 /// The link a personal agent shows, with or without the code in it.
 #[page("/pact/consent")]
 pub(super) async fn consent_page(cx: &Cx) -> TopcoatResult<impl View> {
-    ensure_admin_session(cx).await?;
+    require_admin_session(cx).await?;
     let query: ConsentQuery = parse_query_params(cx).unwrap_or_default();
     Ok(view! { consent_screen(user_code: query.user_code.unwrap_or_default()) })
 }

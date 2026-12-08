@@ -252,7 +252,10 @@ async fn brand_route(
     let Some(caller) = gateway.verifier.verify(authorization).await else {
         return unauthorized();
     };
-    if gateway.callers.check_key(&caller.issuer).is_err() {
+    let Some(host) = super::jwks::issuer_host(&caller.issuer) else {
+        return unauthorized();
+    };
+    if gateway.callers.check_key(&host).is_err() {
         let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
         response
             .headers_mut()
@@ -616,7 +619,13 @@ struct Turn<'a> {
 }
 
 /// A turn's reply text (for later transcripts) and its response body.
-type TurnOutcome = Result<(Option<String>, Value), Failure>;
+type TurnOutcome = Result<TurnReply, Failure>;
+
+struct TurnReply {
+    text: Option<String>,
+    response: Value,
+    receipt: Option<aether_store::pact::MessageReceipt>,
+}
 
 /// A `message:send` message that passed the checks of §4.
 struct CheckedMessage {
@@ -664,7 +673,18 @@ struct ReservedMessage {
     store: SharedPactStore,
     context_id: String,
     message_id: String,
+    created_at: i64,
     settled: bool,
+}
+
+impl ReservedMessage {
+    fn attempt(&self) -> aether_store::pact::MessageAttempt<'_> {
+        aether_store::pact::MessageAttempt {
+            context_id: &self.context_id,
+            message_id: &self.message_id,
+            created_at: self.created_at,
+        }
+    }
 }
 
 impl Drop for ReservedMessage {
@@ -672,14 +692,30 @@ impl Drop for ReservedMessage {
         if self.settled {
             return;
         }
-        // One small delete, on whichever thread drops the request.
-        let discarded = self
-            .store
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .discard_message(&self.context_id, &self.message_id);
-        if let Err(error) = discarded {
-            tracing::warn!(?error, "pact message discard failed after a dropped send");
+        let store = Arc::clone(&self.store);
+        let context_id = std::mem::take(&mut self.context_id);
+        let message_id = std::mem::take(&mut self.message_id);
+        let created_at = self.created_at;
+        let discard = move || {
+            let discarded = store
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .discard_message(aether_store::pact::MessageAttempt {
+                    context_id: &context_id,
+                    message_id: &message_id,
+                    created_at,
+                });
+            if let Err(error) = discarded {
+                tracing::warn!(
+                    ?error,
+                    "pact message discard failed after a dropped send"
+                );
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(discard);
+        } else {
+            discard();
         }
     }
 }
@@ -779,7 +815,12 @@ impl Gateway {
         if let Err(error) = closed {
             tracing::warn!(?error, "pact store idle context cleanup failed");
         }
+        let expired = self.store().delete_expired_authorizations(now);
+        if let Err(error) = expired {
+            tracing::warn!(?error, "pact store authorization cleanup failed");
+        }
         self.callers.retain_recent();
+        self.verifier.maintain();
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, PactStore> {
@@ -809,8 +850,9 @@ impl Gateway {
         blocking_response(gateway, move |gateway| {
             let mut pending = pending;
             let outcome = reply.and_then(|reply| gateway.turn_reply(&pending, reply));
-            let response = gateway.finish_send(&pending.turn(), outcome);
-            pending.reserved.settled = true;
+            let (response, settled) =
+                gateway.finish_send(pending.reserved.attempt(), outcome);
+            pending.reserved.settled = settled;
             response
         })
         .await
@@ -842,13 +884,28 @@ impl Gateway {
                 },
             )?;
         }
-        self.reserve(&context_id, &message)?;
+        let created_at = now();
+        self.reserve(
+            aether_store::pact::MessageAttempt {
+                context_id: &context_id,
+                message_id: &message.message_id,
+                created_at,
+            },
+            &message.text,
+        )?;
+        let mut reserved = ReservedMessage {
+            store: Arc::clone(&self.store),
+            context_id,
+            message_id: message.message_id,
+            created_at,
+            settled: false,
+        };
 
         let turn = Turn {
             brand: &brand,
             caller: &caller,
-            context_id: &context_id,
-            message_id: &message.message_id,
+            context_id: &reserved.context_id,
+            message_id: &reserved.message_id,
         };
         let delegation = match delegation {
             Some(claims) if claims.scopes().any(|scope| scope == brand.scope_id) => {
@@ -856,38 +913,38 @@ impl Gateway {
             }
             other => {
                 let outcome = self.step_up(&turn, other.as_ref());
-                return Err(Box::new(self.finish_send(&turn, outcome)));
+                let (response, settled) = self.finish_send(reserved.attempt(), outcome);
+                reserved.settled = settled;
+                return Err(Box::new(response));
             }
         };
-        let prepared = self
-            .prepare_task(&turn, &message.text)
-            .map_err(|failure| Box::new(self.finish_send(&turn, Err(failure))))?;
-        Ok(PendingTurn {
-            brand,
-            caller,
-            reserved: ReservedMessage {
-                store: Arc::clone(&self.store),
-                context_id,
-                message_id: message.message_id,
-                settled: false,
-            },
-            delegation,
-            prepared,
-        })
+        let prepared = match self.prepare_task(&turn, &message.text) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                let (response, settled) =
+                    self.finish_send(reserved.attempt(), Err(failure));
+                reserved.settled = settled;
+                return Err(Box::new(response));
+            }
+        };
+        Ok(PendingTurn { brand, caller, reserved, delegation, prepared })
     }
 
     /// Records the message in its context. A message seen before answers
     /// with its stored reply.
     fn reserve(
         &self,
-        context_id: &str,
-        message: &CheckedMessage,
+        attempt: aether_store::pact::MessageAttempt<'_>,
+        text: &str,
     ) -> Result<(), Answered> {
+        // The server stops a request after max_seconds plus 60 seconds.
+        // Leave extra time for its blocking cleanup before a retry takes over.
+        let lease = i64::try_from(self.config.max_seconds.saturating_add(120))
+            .unwrap_or(i64::MAX);
         let reservation = self.store().reserve_message(
-            context_id,
-            &message.message_id,
-            &message.text,
-            now(),
+            attempt,
+            text,
+            attempt.created_at.saturating_sub(lease),
         );
         let failure = match reservation {
             Ok(Reservation::New) => return Ok(()),
@@ -911,36 +968,36 @@ impl Gateway {
 
     /// Stores the reply of a turn, or forgets the message when the turn
     /// failed, and returns the response.
-    fn finish_send(&self, turn: &Turn<'_>, outcome: TurnOutcome) -> Response {
-        match outcome {
-            Ok((reply_text, response)) => {
-                if self
-                    .store()
+    fn finish_send(
+        &self,
+        attempt: aether_store::pact::MessageAttempt<'_>,
+        outcome: TurnOutcome,
+    ) -> (Response, bool) {
+        let store = self.store();
+        let failure = match outcome {
+            Ok(reply) => {
+                if store
                     .complete_message(
-                        turn.context_id,
-                        turn.message_id,
-                        reply_text.as_deref(),
-                        &response.to_string(),
+                        attempt,
+                        reply.text.as_deref(),
+                        &reply.response.to_string(),
+                        reply.receipt.as_ref(),
                     )
-                    .is_err()
+                    .is_ok()
                 {
-                    return internal("The reply cannot be stored").into();
+                    return (a2a_json(StatusCode::OK, &reply.response), true);
                 }
-                a2a_json(StatusCode::OK, &response)
+                internal("The reply cannot be stored")
             }
-            Err(failure) => {
-                // Nothing was answered: a retry with the same id runs again.
-                let discarded =
-                    self.store().discard_message(turn.context_id, turn.message_id);
-                if let Err(error) = discarded {
-                    tracing::warn!(
-                        ?error,
-                        "pact message discard failed after send error"
-                    );
-                }
-                failure.into_response()
-            }
+            Err(failure) => failure,
+        };
+        // Nothing was answered: a retry with the same id runs again.
+        let discarded = store.discard_message(attempt);
+        drop(store);
+        if let Err(error) = &discarded {
+            tracing::warn!(?error, "pact message discard failed after send error");
         }
+        (failure.into_response(), discarded.is_ok())
     }
 
     /// The checks of §5.5 step 2, plus this node's own: the grant is bound
@@ -1041,12 +1098,14 @@ impl Gateway {
                 Value::String(authorization.verification_uri_complete),
             );
         }
-        if let Some(delegation) = delegation {
-            metadata.insert(
-                "pact.receipt".to_owned(),
-                self.receipt(turn, delegation, Vec::new(), Vec::new())?,
-            );
-        }
+        let receipt = if let Some(delegation) = delegation {
+            let (value, receipt) =
+                self.receipt(turn, delegation, Vec::new(), Vec::new())?;
+            metadata.insert("pact.receipt".to_owned(), value);
+            Some(receipt)
+        } else {
+            None
+        };
         let text = format!(
             "I need your permission to work for you: {}.",
             turn.brand.scope_description
@@ -1067,7 +1126,7 @@ impl Gateway {
                 "metadata": metadata,
             }
         });
-        Ok((None, task))
+        Ok(TurnReply { text: None, response: task, receipt })
     }
 
     /// The Aether task for one delegated turn.
@@ -1132,7 +1191,7 @@ impl Gateway {
             tool: format!("aether.{}", turn.brand.capability),
             args_hash: Some(pending.prepared.args_hash.clone()),
         }];
-        let receipt = self.receipt(
+        let (receipt_value, receipt) = self.receipt(
             &turn,
             &pending.delegation,
             vec![turn.brand.scope_id.clone()],
@@ -1144,10 +1203,10 @@ impl Gateway {
                 "contextId": turn.context_id,
                 "role": "ROLE_AGENT",
                 "parts": [{ "text": reply }],
-                "metadata": { "pact.receipt": receipt },
+                "metadata": { "pact.receipt": receipt_value },
             }
         });
-        Ok((Some(reply), response))
+        Ok(TurnReply { text: Some(reply), response, receipt: Some(receipt) })
     }
 
     /// Waits until the task ends, or until the policy's time limit and a
@@ -1215,7 +1274,7 @@ impl Gateway {
         delegation: &DelegationClaims,
         scopes_used: Vec<String>,
         actions: Vec<ReceiptAction>,
-    ) -> Result<Value, Failure> {
+    ) -> Result<(Value, aether_store::pact::MessageReceipt), Failure> {
         let claims = ReceiptClaims {
             grant_id: delegation.grant_id.clone(),
             user: delegation.sub.clone(),
@@ -1227,16 +1286,12 @@ impl Gateway {
         };
         let receipt = sign_receipt(&self.key, &claims)
             .map_err(|_| internal("The receipt cannot be signed"))?;
-        self.store()
-            .put_receipt(
-                turn.context_id,
-                turn.message_id,
-                &claims.grant_id,
-                &receipt.jws,
-                now(),
-            )
-            .map_err(|_| internal("The receipt cannot be stored"))?;
-        Ok(json!(receipt))
+        let stored = aether_store::pact::MessageReceipt {
+            grant_id: claims.grant_id,
+            jws: receipt.jws.clone(),
+            created_at: now(),
+        };
+        Ok((json!(receipt), stored))
     }
 
     // -- Device authorization (§5.3, RFC 8628) --

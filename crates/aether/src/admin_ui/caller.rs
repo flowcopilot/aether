@@ -18,9 +18,10 @@ use topcoat::{
 };
 
 use super::{
-    Page, admin_page, ensure_admin_session,
+    Page, admin_page,
     hub::{hub_failure, hub_section, hub_setting},
     layout::{Tab, node_header},
+    require_admin_session,
     shared::{IdForm, Notice},
 };
 use crate::{
@@ -52,7 +53,7 @@ pub(super) async fn caller_screen(
     cx: &Cx,
     #[default] notice: Notice,
 ) -> TopcoatResult<impl View> {
-    ensure_admin_session(cx).await?;
+    require_admin_session(cx).await?;
     let Page(Some(page)) = app_context::<Page>(cx) else {
         return Err(internal_server_error(std::io::Error::other(
             "the caller screen needs a data directory",

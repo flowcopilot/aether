@@ -24,11 +24,21 @@ const MAX_SOCKET_BYTES: u64 = 65_536;
 /// and a caller then saw a timeout for a request that the node still answers.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(12);
 
+const fn max_audit_page() -> usize {
+    51
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum Request {
-    Audit,
+    Audit {
+        #[serde(default)]
+        cursor: usize,
+        #[serde(default = "max_audit_page")]
+        limit: usize,
+    },
     DirectGrants,
+    OwnerGrants,
     CreateInvite {
         friend_name: String,
         endpoint_id: String,
@@ -36,6 +46,9 @@ pub enum Request {
     },
     RevokeGrant {
         id: String,
+    },
+    SetHub {
+        url: String,
     },
     SetRelay {
         url: Option<String>,
@@ -111,9 +124,29 @@ pub fn start(path: &Path, administration: SharedAdministration) -> io::Result<()
         .ok_or_else(|| io::Error::other("socket path has no parent"))?
         .to_path_buf();
     let listener = bind_private(path, &data_dir)?;
+    let (queue, waiting) = std::sync::mpsc::sync_channel(16);
+    let waiting = std::sync::Arc::new(std::sync::Mutex::new(waiting));
+    for _ in 0..4 {
+        let waiting = std::sync::Arc::clone(&waiting);
+        let administration = administration.clone();
+        let data_dir = data_dir.clone();
+        thread::spawn(move || {
+            loop {
+                let Ok(stream) = waiting
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv()
+                else {
+                    break;
+                };
+                let _ = serve(stream, &administration, &data_dir);
+            }
+        });
+    }
+    drop(administration);
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let _ = serve(stream, &administration, &data_dir);
+            let _ = queue.try_send(stream);
         }
     });
     Ok(())
@@ -209,20 +242,27 @@ fn handle(
                 days,
             )
         }
-        Request::Audit => with_lock(administration, |administration| {
-            match administration.audit_entries() {
+        Request::Audit { cursor, limit } => {
+            match aether_store::NodeStore::in_dir(data_dir).and_then(|store| {
+                crate::admin::read_audit_entries(
+                    &store,
+                    cursor,
+                    limit.min(max_audit_page()),
+                )
+            }) {
                 Ok(entries) => Response::Audit { entries },
                 Err(_) => Response::Error { code: "unavailable".to_owned() },
             }
-        }),
-        Request::DirectGrants => {
+        }
+        request @ (Request::DirectGrants | Request::OwnerGrants) => {
             with_lock(administration, |administration| match administration.grants() {
                 Ok(grants) => Response::DirectGrants {
                     grants: grants
                         .into_iter()
                         .filter(|grant| {
-                            grant.scope_id.as_str() == crate::direct::SCOPE
-                                && grant.expires_at > std::time::SystemTime::now()
+                            crate::admin::grant_is_owner_visible(grant)
+                                && (matches!(request, Request::OwnerGrants)
+                                    || grant.scope_id.as_str() == crate::direct::SCOPE)
                         })
                         .map(|grant| DirectGrantInfo {
                             id: grant.id.as_str().to_owned(),
@@ -243,8 +283,7 @@ fn handle(
                 return Response::Error { code: "unavailable".to_owned() };
             };
             if !grants.iter().any(|grant| {
-                grant.id.as_str() == id
-                    && grant.scope_id.as_str() == crate::direct::SCOPE
+                grant.id.as_str() == id && crate::admin::grant_is_owner_visible(grant)
             }) {
                 return Response::Error { code: "not_found".to_owned() };
             }
@@ -253,12 +292,21 @@ fn handle(
                 Err(error) => error_response(&error),
             }
         }),
-        Request::SetRelay { url } => with_lock(administration, |administration| {
-            match administration.set_relay(url) {
-                Ok(()) => Response::Applied,
+        Request::SetHub { url } => with_lock(administration, |administration| {
+            let change = match (ChangeRequest::Hub { url }).into_change() {
+                Ok(change) => change,
+                Err(error) => return error_response(&error),
+            };
+            match administration.apply(&change, AuditActor::Mcp) {
+                Ok(ApplyOutcome::Applied) => Response::Applied,
+                Ok(ApplyOutcome::Pending) => Response::Pending,
                 Err(error) => error_response(&error),
             }
         }),
+        Request::SetRelay { url } => match set_relay(administration, data_dir, url) {
+            Ok(()) => Response::Applied,
+            Err(error) => error_response(&error),
+        },
         Request::Cancel { task_id } => with_lock(administration, |administration| {
             match administration.cancel_task(&task_id) {
                 Ok(()) => Response::Cancelled,
@@ -272,18 +320,16 @@ fn handle(
             }
         }),
         Request::Change { change, dry_run } => {
-            with_lock(administration, |administration| {
-                let change = match change.as_ref().clone().into_change() {
-                    Ok(change) => change,
-                    Err(error) => return error_response(&error),
-                };
-                match administration.submit(&change, AuditActor::Mcp, dry_run) {
-                    Ok(ChangeOutcome::Validated) => Response::Validated,
-                    Ok(ChangeOutcome::Applied) => Response::Applied,
-                    Ok(ChangeOutcome::Pending) => Response::Pending,
-                    Err(error) => error_response(&error),
-                }
-            })
+            let change = match change.as_ref().clone().into_change() {
+                Ok(change) => change,
+                Err(error) => return error_response(&error),
+            };
+            match crate::admin::submit_shared(administration, &change, dry_run) {
+                Ok(ChangeOutcome::Validated) => Response::Validated,
+                Ok(ChangeOutcome::Applied) => Response::Applied,
+                Ok(ChangeOutcome::Pending) => Response::Pending,
+                Err(error) => error_response(&error),
+            }
         }
         Request::UpdatePolicy {
             workspace,
@@ -333,6 +379,30 @@ fn handle(
             }
         }),
     }
+}
+
+fn set_relay(
+    administration: &SharedAdministration,
+    data_dir: &Path,
+    url: Option<String>,
+) -> Result<(), crate::admin::AdminError> {
+    use crate::admin::AdminError;
+    use aether_store::AuditResult;
+    if url.as_deref().is_some_and(|url| !crate::transport::relay::valid_relay_url(url))
+    {
+        return Err(AdminError::InvalidField("relay"));
+    }
+    let node = administration.lock().map_err(|_| AdminError::Store)?.relay_node()?;
+    let store =
+        aether_store::NodeStore::in_dir(data_dir).map_err(|_| AdminError::Store)?;
+    let audit = store
+        .record_change(AuditActor::Mcp, AuditResult::Applied)
+        .map_err(|_| AdminError::Store)?;
+    let result = node.set_relay(url);
+    if result.is_err() {
+        store.fail_change(audit).map_err(|_| AdminError::Store)?;
+    }
+    result
 }
 
 /// The response of `respond` with the locked administration; `unavailable`
@@ -463,7 +533,7 @@ mod tests {
             Response::Pending
         ));
         assert!(matches!(
-            send(&socket, &Request::Audit).expect("audit must send"),
+            send(&socket, &Request::Audit { cursor: 0, limit: 50 }).expect("audit must send"),
             Response::Audit { entries }
                 if entries.last().is_some_and(|entry| entry.actor == "mcp" && entry.result == "pending")
         ));

@@ -109,6 +109,28 @@ impl DataDir {
         self.root.join("admin-page.url")
     }
 
+    /// The owner-only URL that creates a browser session.
+    #[must_use]
+    pub fn admin_session_url_file(&self) -> PathBuf {
+        self.root.join("admin-session.url")
+    }
+
+    pub(crate) fn write_admin_session_url(&self, url: &str) -> io::Result<()> {
+        use std::{fs, io::Write as _, os::unix::fs::OpenOptionsExt as _};
+        let staged = self.root.join(format!(".admin-session-{}", uuid::Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)?;
+        let result = writeln!(file, "{url}")
+            .and_then(|()| fs::rename(&staged, self.admin_session_url_file()));
+        if result.is_err() {
+            let _ = fs::remove_file(staged);
+        }
+        result
+    }
+
     pub fn write_admin_page_url(&self, url: &str) -> io::Result<()> {
         std::fs::write(self.admin_page_url_file(), format!("{url}\n"))
     }

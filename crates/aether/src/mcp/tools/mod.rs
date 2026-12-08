@@ -12,10 +12,17 @@ use super::McpServer;
 impl McpServer {
     #[allow(clippy::arithmetic_side_effects)]
     pub(crate) fn tools(&self) -> ToolRouter<Self> {
+        let mut caller = Self::caller_tool_router();
         if self.caller_only {
-            return Self::caller_tool_router();
+            for tool in caller.list_all() {
+                if !super::CALLER_TOOLS.contains(&tool.name.as_ref()) {
+                    caller.remove_route(tool.name.as_ref());
+                }
+            }
+            caller
+        } else {
+            Self::admin_tool_router() + Self::hub_tool_router() + caller
         }
-        Self::admin_tool_router() + Self::hub_tool_router() + Self::caller_tool_router()
     }
 }
 

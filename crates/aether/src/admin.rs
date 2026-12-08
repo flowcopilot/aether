@@ -6,8 +6,8 @@ use std::{
 
 use aether_core::Grant;
 use aether_store::{
-    AuditActor, AuditResult, ChangeKind, ManagedMember, NodeStore, NodeSummary,
-    StoreError, TaskActivity,
+    AuditActor, ChangeKind, ManagedMember, NodeStore, NodeSummary, StoreError,
+    TaskActivity,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,10 +59,14 @@ pub enum ChangeRequest {
     Policy {
         settings: crate::policy::PolicySettings,
     },
+    Hub {
+        url: String,
+    },
 }
 
 /// The id of the one pending policy change.
 const POLICY_CHANGE_ID: &str = "policy";
+const HUB_CHANGE_ID: &str = "hub";
 
 // The wire form of a `ChangeRequest`, as MCP and the admin socket send it:
 // the grant travels encoded, and the limit id as its name. The MCP schema of
@@ -124,8 +128,8 @@ impl TryFrom<&ChangeRequest> for ChangeRequestWire {
             ChangeRequest::Limit { id, limit } => {
                 Self::Limit { id: id.as_str().to_owned(), limit: *limit }
             }
-            ChangeRequest::Policy { .. } => {
-                return Err("policy settings have no change form".to_owned());
+            ChangeRequest::Policy { .. } | ChangeRequest::Hub { .. } => {
+                return Err("settings have no change form".to_owned());
             }
         })
     }
@@ -205,6 +209,9 @@ impl ChangeRequest {
             }
             Self::Capability { capability, .. } => valid(capability, "capability")?,
             Self::Limit { .. } => {}
+            Self::Hub { url } => {
+                normalized_hub(url)?;
+            }
             Self::Policy { settings } => {
                 crate::policy::validate_policy_settings(settings)
                     .map_err(|_| AdminError::InvalidField("policy"))?;
@@ -237,6 +244,7 @@ impl ChangeRequest {
                     .map(|limit| Self::Limit { id: limit_id, limit })
                     .map_err(|_| AdminError::InvalidField("limit"))
             }
+            ChangeKind::Hub => Ok(Self::Hub { url: value }),
             ChangeKind::Policy => serde_json::from_str(&value)
                 .map(|settings| Self::Policy { settings })
                 .map_err(|_| AdminError::InvalidField("policy")),
@@ -252,6 +260,7 @@ impl ChangeRequest {
             | Self::Capability { id, .. } => id,
             Self::Limit { id, .. } => id.as_str(),
             Self::Policy { .. } => POLICY_CHANGE_ID,
+            Self::Hub { .. } => HUB_CHANGE_ID,
         }
     }
 
@@ -264,6 +273,7 @@ impl ChangeRequest {
             Self::Capability { .. } => ChangeKind::Capability,
             Self::Limit { .. } => ChangeKind::Limit,
             Self::Policy { .. } => ChangeKind::Policy,
+            Self::Hub { .. } => ChangeKind::Hub,
         }
     }
 
@@ -272,7 +282,8 @@ impl ChangeRequest {
         match self {
             Self::Workspace { path: value, .. }
             | Self::Directory { url: value, .. }
-            | Self::Capability { capability: value, .. } => value.clone(),
+            | Self::Capability { capability: value, .. }
+            | Self::Hub { url: value } => value.clone(),
             Self::Grant { grant, .. } => crate::identity::encode_grant(grant)
                 .expect("a validated grant must encode"),
             Self::Limit { limit, .. } => limit.to_string(),
@@ -280,6 +291,15 @@ impl ChangeRequest {
                 serde_json::to_string(settings).expect("policy settings must encode")
             }
         }
+    }
+}
+
+pub(crate) fn normalized_hub(url: &str) -> Result<Option<String>, AdminError> {
+    let url = url.trim().trim_end_matches('/');
+    if url == crate::hub_client::HUB_OFF {
+        Ok(Some(url.to_owned()))
+    } else {
+        crate::hub_client::hub_setting(url).map_err(|_| AdminError::InvalidField("url"))
     }
 }
 
@@ -295,6 +315,7 @@ fn valid(value: &str, field: &'static str) -> Result<(), AdminError> {
 pub struct PendingChange {
     pub id: String,
     pub kind: String,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -320,6 +341,7 @@ pub struct Administration {
     /// A change that the node refused and whose stored value is still to
     /// put back, because the store failed. No request runs before that.
     undo: Option<Undo>,
+    network_change: bool,
 }
 
 struct Undo {
@@ -329,6 +351,73 @@ struct Undo {
 }
 
 pub type SharedAdministration = Arc<Mutex<Administration>>;
+
+/// Applies a synchronous MCP request without holding the administration
+/// lock while the directory publication waits for the network.
+pub(crate) fn submit_shared(
+    shared: &SharedAdministration,
+    change: &Change,
+    dry_run: bool,
+) -> Result<ChangeOutcome, AdminError> {
+    let mut admin = shared.lock().map_err(|_| AdminError::Store)?;
+    if dry_run
+        || !change.uses_network()
+        || admin.change_requires_confirmation(change, AuditActor::Mcp)
+    {
+        return admin.submit(change, AuditActor::Mcp, dry_run);
+    }
+    let previous = admin.keep_now(change, AuditActor::Mcp)?.ok_or(AdminError::Store)?;
+    finish_network_change(shared, admin, change, previous)
+        .map(|()| ChangeOutcome::Applied)
+}
+
+/// Confirms a change from the owner page. A slow publication does not
+/// block administration reads and cannot race another configuration write.
+pub(crate) fn confirm_shared(
+    shared: &SharedAdministration,
+    id: &str,
+) -> Result<(), AdminError> {
+    let mut admin = shared.lock().map_err(|_| AdminError::Store)?;
+    admin.settle()?;
+    let change = admin.read_pending(id)?;
+    let Some(previous) = admin.keep_confirmed(&change, id)? else {
+        return admin.audited(Ok(()));
+    };
+    if change.uses_network() {
+        finish_network_change(shared, admin, &change, previous)
+    } else {
+        let result = admin.finish_live(&change, previous);
+        admin.audited(result)
+    }
+}
+
+fn finish_network_change(
+    shared: &SharedAdministration,
+    mut admin: std::sync::MutexGuard<'_, Administration>,
+    change: &Change,
+    previous: aether_store::Replaced,
+) -> Result<(), AdminError> {
+    admin.network_change = true;
+    let live = admin.live.clone();
+    drop(admin);
+    let result = match (&change.request, live) {
+        (ChangeRequest::Directory { url, .. }, Some(live)) => live.renew_directory(url),
+        (ChangeRequest::Capability { capability, .. }, Some(live)) => {
+            live.publish_capability(capability)
+        }
+        (ChangeRequest::Directory { .. }, None) => {
+            Err(AdminError::Unsupported("directory"))
+        }
+        (ChangeRequest::Capability { .. }, None) => {
+            Err(AdminError::Unsupported("capability"))
+        }
+        _ => Err(AdminError::Store),
+    };
+    let mut admin = shared.lock().map_err(|_| AdminError::Store)?;
+    admin.network_change = false;
+    let result = admin.finish_result(change, previous, result);
+    admin.audited(result)
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
 pub enum GrantApplyError {
@@ -634,6 +723,7 @@ impl Administration {
             live: None,
             audited: tokio::sync::watch::Sender::new(()),
             undo: None,
+            network_change: false,
         }
     }
 
@@ -695,6 +785,9 @@ impl Administration {
     /// an earlier request could not. Until this works, the store and the
     /// node differ, so the request that called it must not run.
     fn settle(&mut self) -> Result<(), AdminError> {
+        if self.network_change {
+            return Err(AdminError::Store);
+        }
         if let Some(undo) = self.undo.take()
             && self.store.revert_change(undo.kind, &undo.id, &undo.replaced).is_err()
         {
@@ -735,15 +828,41 @@ impl Administration {
         change: &Change,
         actor: AuditActor,
     ) -> Result<(), AdminError> {
+        let replaced = self.keep_now(change, actor)?;
+        replaced.map_or(Ok(()), |replaced| self.finish_live(change, replaced))
+    }
+
+    fn keep_now(
+        &mut self,
+        change: &Change,
+        actor: AuditActor,
+    ) -> Result<Option<aether_store::Replaced>, AdminError> {
         self.settle()?;
         self.check_live(change)?;
         let revision = self.next_revision()?;
+        let setting = match &change.request {
+            ChangeRequest::Policy { settings } => {
+                let value = crate::policy::policy_with_settings(&self.store, settings)
+                    .map_err(|_| AdminError::Store)?;
+                Some(self.store.apply_policy(&value, actor, revision))
+            }
+            ChangeRequest::Hub { url } => {
+                let url = normalized_hub(url)?;
+                Some(self.store.apply_hub(url.as_deref(), actor, revision))
+            }
+            _ => None,
+        };
+        if let Some(result) = setting {
+            result.map_err(|_| AdminError::Store)?;
+            self.revision.store(revision, std::sync::atomic::Ordering::Release);
+            return Ok(None);
+        }
         let replaced = self
             .store
             .apply_change(change.kind(), change.id(), &change.value(), actor, revision)
             .map_err(|_| AdminError::Store)?;
         self.revision.store(revision, std::sync::atomic::Ordering::Release);
-        self.finish_live(change, replaced)
+        Ok(Some(replaced))
     }
 
     /// Refuses, before the store has `change`, a workspace that the running
@@ -765,7 +884,17 @@ impl Administration {
         change: &Change,
         replaced: aether_store::Replaced,
     ) -> Result<(), AdminError> {
-        let Err(error) = self.apply_live(change) else {
+        let result = self.apply_live(change);
+        self.finish_result(change, replaced, result)
+    }
+
+    fn finish_result(
+        &mut self,
+        change: &Change,
+        replaced: aether_store::Replaced,
+        result: Result<(), AdminError>,
+    ) -> Result<(), AdminError> {
+        let Err(error) = result else {
             return Ok(());
         };
         if self.store.revert_change(change.kind(), change.id(), &replaced).is_err() {
@@ -812,10 +941,7 @@ impl Administration {
                 .ok_or(AdminError::Unsupported("capability"))
                 .and_then(|live| live.publish_capability(capability)),
             // The running node keeps its settings until it starts again.
-            ChangeRequest::Policy { settings } => {
-                crate::policy::save_policy_settings_in_store(&self.store, settings)
-                    .map_err(|_| AdminError::Store)
-            }
+            ChangeRequest::Policy { .. } | ChangeRequest::Hub { .. } => Ok(()),
         }
     }
 
@@ -860,25 +986,50 @@ impl Administration {
 
     fn confirm_pending(&mut self, id: &str) -> Result<(), AdminError> {
         self.settle()?;
+        let change = self.read_pending(id)?;
+        let replaced = self.keep_confirmed(&change, id)?;
+        replaced.map_or(Ok(()), |replaced| self.finish_live(&change, replaced))
+    }
+
+    fn read_pending(&self, id: &str) -> Result<Change, AdminError> {
         let pending = self.store.pending_change_ignoring_expiry(id).map_err(
             |error| match error {
                 StoreError::NotFound => AdminError::ConfirmationRequired,
                 _ => AdminError::Store,
             },
         )?;
-        let change = change_from_pending(&pending)?;
+        change_from_pending(&pending)
+    }
+
+    fn keep_confirmed(
+        &mut self,
+        change: &Change,
+        id: &str,
+    ) -> Result<Option<aether_store::Replaced>, AdminError> {
         self.check_not_stale(id)?;
-        self.check_live(&change)?;
+        self.check_live(change)?;
         let revision = self.next_revision()?;
-        let replaced = self.store.confirm_pending_change(id, revision).map_err(
-            |error| match error {
-                StoreError::InvalidState => AdminError::Expired,
-                StoreError::NotFound => AdminError::ConfirmationRequired,
-                _ => AdminError::Store,
-            },
-        )?;
+        let result = match &change.request {
+            ChangeRequest::Policy { settings } => {
+                let value = crate::policy::policy_with_settings(&self.store, settings)
+                    .map_err(|_| AdminError::Store)?;
+                self.store.confirm_pending_policy(id, revision, &value).map(|()| None)
+            }
+            ChangeRequest::Hub { url } => {
+                let url = normalized_hub(url)?;
+                self.store
+                    .confirm_pending_hub(id, revision, url.as_deref())
+                    .map(|()| None)
+            }
+            _ => self.store.confirm_pending_change(id, revision).map(Some),
+        };
+        let replaced = result.map_err(|error| match error {
+            StoreError::InvalidState => AdminError::Expired,
+            StoreError::NotFound => AdminError::ConfirmationRequired,
+            _ => AdminError::Store,
+        })?;
         self.revision.store(revision, std::sync::atomic::Ordering::Release);
-        self.finish_live(&change, replaced)
+        Ok(replaced)
     }
 
     /// Rejects confirming `id` if some other change was stored after it was
@@ -951,24 +1102,12 @@ impl Administration {
             self.queue_pending(&change)?;
             return Ok(ApplyOutcome::Pending);
         }
-        // The audit record is written first, so that no saved policy is
-        // without one.
-        let audit = self
-            .store
-            .record_change(actor, AuditResult::Applied)
-            .map_err(|_| AdminError::Store)?;
-        if crate::policy::save_policy_settings_in_store(&self.store, settings).is_err()
-        {
-            // The record stays `applied` when this fails too: the policy
-            // may be saved in part.
-            let _ = self.store.fail_change(audit);
-            return Err(AdminError::Store);
-        }
+        self.apply_now(&change, actor)?;
         Ok(ApplyOutcome::Applied)
     }
 
-    pub fn set_relay(&self, relay: Option<String>) -> Result<(), AdminError> {
-        self.live.as_ref().ok_or(AdminError::Unsupported("relay"))?.set_relay(relay)
+    pub(crate) fn relay_node(&self) -> Result<Arc<dyn LiveNode>, AdminError> {
+        self.live.clone().ok_or(AdminError::Unsupported("relay"))
     }
 
     /// Starts a round of the node's outbox at once, so that a new task does
@@ -996,17 +1135,17 @@ impl Administration {
         Ok(self.audit_entries()?.into_iter().map(|entry| entry.result).collect())
     }
     pub fn audit_entries(&self) -> Result<Vec<AuditEntry>, aether_store::StoreError> {
-        Ok(self
-            .store
-            .audit_records()?
-            .into_iter()
-            .map(|record| AuditEntry {
-                actor: record.actor.as_str().to_owned(),
-                action: record.action.as_str().to_owned(),
-                result: record.result.as_str().to_owned(),
-            })
-            .collect())
+        self.audit_entries_page(0, usize::MAX)
     }
+
+    pub fn audit_entries_page(
+        &self,
+        cursor: usize,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, StoreError> {
+        read_audit_entries(&self.store, cursor, limit)
+    }
+
     pub fn pending(&self) -> Result<Vec<PendingChange>, aether_store::StoreError> {
         Ok(self
             .store
@@ -1015,6 +1154,19 @@ impl Administration {
             .map(|change| PendingChange {
                 id: change.id,
                 kind: change.kind.as_str().to_owned(),
+                detail: (change.kind == ChangeKind::Hub)
+                    .then(|| normalized_hub(&change.value).ok())
+                    .flatten()
+                    .map(|url| match url.as_deref() {
+                        Some(crate::hub_client::HUB_OFF) => {
+                            "Turn name hub access off".to_owned()
+                        }
+                        Some(url) => format!("Use {url} as the name hub"),
+                        None => format!(
+                            "Use {} as the name hub",
+                            crate::hub_client::DEFAULT_HUB_URL
+                        ),
+                    }),
             })
             .collect())
     }
@@ -1066,7 +1218,37 @@ impl Administration {
     }
 }
 
+pub(crate) fn read_audit_entries(
+    store: &NodeStore,
+    cursor: usize,
+    limit: usize,
+) -> Result<Vec<AuditEntry>, StoreError> {
+    Ok(store
+        .audit_records_page(cursor, limit)?
+        .into_iter()
+        .map(|record| AuditEntry {
+            actor: record.actor.as_str().to_owned(),
+            action: record.action.as_str().to_owned(),
+            result: record.result.as_str().to_owned(),
+        })
+        .collect())
+}
+
+pub(crate) fn grant_is_owner_visible(grant: &Grant) -> bool {
+    matches!(
+        grant.scope_id.as_str(),
+        crate::direct::SCOPE | crate::pact::config::SCOPE_ID
+    ) && grant.expires_at > SystemTime::now()
+}
+
 impl Change {
+    const fn uses_network(&self) -> bool {
+        matches!(
+            self.request,
+            ChangeRequest::Directory { .. } | ChangeRequest::Capability { .. }
+        )
+    }
+
     #[must_use]
     pub fn is_high_risk(&self) -> bool {
         match &self.request {
@@ -1075,7 +1257,8 @@ impl Change {
             }
             ChangeRequest::Workspace { .. }
             | ChangeRequest::Capability { .. }
-            | ChangeRequest::Policy { .. } => true,
+            | ChangeRequest::Policy { .. }
+            | ChangeRequest::Hub { .. } => true,
             _ => false,
         }
     }
@@ -1167,6 +1350,71 @@ mod tests {
     }
 
     #[test]
+    fn policy_saves_keep_lower_live_queue_limits_until_approval() {
+        use aether_core::limits::QueueLimitId::Global;
+        use aether_store::{AuditActor, ChangeKind};
+        let (directory, mut admin) = in_temp_dir();
+        let data_dir = directory.path();
+        crate::node_builder::load_or_create_service(
+            &data_dir.join("missing.json"),
+            data_dir,
+            "codex".into(),
+            None,
+        )
+        .unwrap();
+        let mut policy = crate::policy::policy_settings(data_dir).unwrap().unwrap();
+        policy.queue.set(Global, 4);
+        admin.save_policy_settings(&policy, AuditActor::Ui).unwrap();
+        admin.apply(&limit_change(Global, 2), AuditActor::Ui).unwrap();
+
+        assert_eq!(
+            admin.save_policy_settings(&policy, AuditActor::Mcp),
+            Ok(super::ApplyOutcome::Pending)
+        );
+        assert_eq!(
+            admin
+                .store
+                .applied_change(ChangeKind::Limit, Global.as_str())
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
+        admin.confirm_ui("policy").unwrap();
+        assert_eq!(
+            admin.store.applied_change(ChangeKind::Limit, Global.as_str()).unwrap(),
+            None
+        );
+        assert_eq!(admin.store.admin_revision(), Ok(3));
+    }
+
+    #[test]
+    fn an_owner_policy_save_makes_an_older_change_stale() {
+        use aether_store::AuditActor;
+        let (directory, mut admin) = in_temp_dir();
+        let data_dir = directory.path();
+        crate::node_builder::load_or_create_service(
+            &data_dir.join("missing.json"),
+            data_dir,
+            "codex".into(),
+            None,
+        )
+        .unwrap();
+        let change = ChangeRequest::Workspace {
+            id: "project".to_owned(),
+            path: "/other".to_owned(),
+        }
+        .into_change()
+        .unwrap();
+        assert_eq!(
+            admin.submit(&change, AuditActor::Mcp, false),
+            Ok(ChangeOutcome::Pending)
+        );
+        let policy = crate::policy::policy_settings(data_dir).unwrap().unwrap();
+        admin.save_policy_settings(&policy, AuditActor::Ui).unwrap();
+        assert_eq!(admin.confirm_ui("project"), Err(AdminError::Stale));
+    }
+
+    #[test]
     fn typed_changes_validate_their_own_fields() {
         assert!(matches!(
             ChangeRequest::Directory {
@@ -1215,7 +1463,11 @@ mod tests {
             .expect("limit increase must queue");
         assert_eq!(
             administration.pending().expect("pending"),
-            [PendingChange { id: "queue_global".to_owned(), kind: "limit".to_owned() }]
+            [PendingChange {
+                id: "queue_global".to_owned(),
+                kind: "limit".to_owned(),
+                detail: None
+            }]
         );
     }
 
@@ -1233,7 +1485,11 @@ mod tests {
             .expect("limit change without a reader must queue");
         assert_eq!(
             administration.pending().expect("pending"),
-            [PendingChange { id: "queue_global".to_owned(), kind: "limit".to_owned() }]
+            [PendingChange {
+                id: "queue_global".to_owned(),
+                kind: "limit".to_owned(),
+                detail: None
+            }]
         );
 
         // A reader that errors on every call is exactly as unproven as no
@@ -1251,7 +1507,8 @@ mod tests {
             administration.pending().expect("pending"),
             [PendingChange {
                 id: "queue_per_peer".to_owned(),
-                kind: "limit".to_owned()
+                kind: "limit".to_owned(),
+                detail: None
             }]
         );
     }
@@ -1278,7 +1535,8 @@ mod tests {
             administration.pending().expect("pending"),
             [PendingChange {
                 id: "running_tasks".to_owned(),
-                kind: "limit".to_owned()
+                kind: "limit".to_owned(),
+                detail: None
             }]
         );
         // Zero and more than the maximum are not limits.
@@ -1907,7 +2165,8 @@ mod tests {
             administration.pending().expect("pending"),
             [PendingChange {
                 id: "workspace".to_owned(),
-                kind: "workspace".to_owned()
+                kind: "workspace".to_owned(),
+                detail: None
             }]
         );
         administration.confirm_ui("workspace").expect("change must confirm");

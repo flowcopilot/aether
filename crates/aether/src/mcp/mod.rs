@@ -72,12 +72,11 @@ pub(crate) enum Wake {
 /// The tools of `--caller-only`: they send tasks and read answers, and they
 /// manage no owner setting. The tests check that each one is in the full
 /// router, so a renamed tool fails the tests.
-pub const CALLER_TOOLS: [&str; 7] = [
+pub const CALLER_TOOLS: [&str; 6] = [
     "aether.agents.list",
     "aether.agents.find",
     "aether.people.find",
     "aether.task.send",
-    "aether.task.cancel",
     "aether.inbox.list",
     "aether.inbox.read",
 ];
@@ -280,8 +279,12 @@ impl McpServer {
         }
     }
 
-    fn audit_entries(&self) -> Result<Vec<AuditEntry>, &'static str> {
-        match self.ask(&Request::Audit) {
+    fn audit_entries(
+        &self,
+        cursor: usize,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, &'static str> {
+        match self.ask(&Request::Audit { cursor, limit }) {
             Ok(Response::Audit { entries }) => Ok(entries),
             Ok(Response::Error { .. }) | Err(_) => {
                 Err("administration service is unavailable")

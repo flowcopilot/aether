@@ -157,24 +157,35 @@ impl State {
 
     async fn open_consent_page(&mut self) {
         let browser = self.browser();
+        if self.cookie.is_none() {
+            let login = reqwest::Client::builder()
+                .danger_accept_invalid_certs(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("browser must build")
+                .get(&self.node().admin_session)
+                .send()
+                .await
+                .expect("admin session");
+            assert_eq!(login.status(), reqwest::StatusCode::SEE_OTHER);
+            let cookie = login
+                .headers()
+                .get(reqwest::header::SET_COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .expect("admin session cookie");
+            self.cookie = Some(cookie.to_owned());
+        }
         let page = browser
             .get(format!(
                 "{}/pact/consent?user_code={}",
                 self.node().admin,
                 self.user_code.as_deref().expect("a device flow must have started")
             ))
+            .header(reqwest::header::COOKIE, self.cookie.as_deref().expect("session"))
             .send()
             .await
             .expect("consent page");
-        let cookie = page
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .filter_map(|value| value.split(';').next())
-            .collect::<Vec<_>>()
-            .join("; ");
-        self.cookie = Some(cookie);
         self.page = Some(page.text().await.expect("page text"));
     }
 
@@ -304,6 +315,7 @@ struct Node {
     brand: String,
     /// The admin UI, without a trailing slash.
     admin: String,
+    admin_session: String,
     /// Holds the policy, the workspace and the data of the node.
     _directory: TempDir,
 }
@@ -372,6 +384,13 @@ impl Node {
             public,
             brand,
             admin,
+            admin_session: std::fs::read_to_string(
+                aether::data_dir::DataDir::new(&node_dir.data_dir)
+                    .admin_session_url_file(),
+            )
+            .expect("session link")
+            .trim()
+            .to_owned(),
             _directory: node_dir.temp,
         })
     }
@@ -610,6 +629,11 @@ async fn owner_revokes(world: &mut super::World) {
     let grant_id =
         pact.receipt()["claims"]["grantId"].as_str().expect("grant id").to_owned();
     // The owner uses the admin session from the consent page.
+    let listed = pact.submit("/revoke", &[("grant_id", grant_id.as_str())]).await;
+    assert!(listed.status().is_success());
+    let page = listed.text().await.expect("sharing page");
+    assert!(page.contains("PACT delegations"));
+    assert!(page.contains("Confirm revocation"));
     let revoked = pact
         .submit("/revoke", &[("grant_id", grant_id.as_str()), ("confirm", "yes")])
         .await;
