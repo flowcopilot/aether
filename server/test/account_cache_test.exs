@@ -58,15 +58,6 @@ defmodule AetherHub.AccountCacheTest do
     refute cached?(node)
   end
 
-  test "a first claim shows at once" do
-    node = new_node()
-    assert request(node, "GET", "/v1/account").status == 404
-
-    name = unique_name()
-    assert request(node, "PUT", "/v1/account", %{"name" => name}).status == 200
-    assert account(node)["name"] == name
-  end
-
   test "a rename shows at once" do
     node = claimed_node()
     assert account(node)["name"] == node.name

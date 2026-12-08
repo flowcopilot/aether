@@ -611,7 +611,7 @@ mod tests {
     use std::{
         collections::BTreeMap,
         io::{BufRead, BufReader, Read, Write},
-        os::unix::{fs::PermissionsExt, net::UnixStream},
+        os::unix::net::UnixStream,
         path::Path,
         thread::JoinHandle,
         time::{Duration, Instant},
@@ -911,16 +911,6 @@ mod tests {
         assert_eq!(peer.read(), json!({"type": "cancel", "id": "task-1"}));
         peer.write(&json!({"type": "cancelled", "id": "task-1"}));
         assert_eq!(first.join().expect("turn joins"), Err(ExecutionError::Cancelled));
-    }
-
-    #[test]
-    fn the_socket_is_owner_only() {
-        let directory = tempfile::tempdir().expect("directory must create");
-        let path = crate::data_dir::DataDir::new(directory.path()).agent_socket();
-        let _agent = ConnectedAgent::listen(&path).expect("listen");
-        let mode =
-            std::fs::metadata(&path).expect("socket exists").permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

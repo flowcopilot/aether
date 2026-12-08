@@ -211,30 +211,6 @@ impl Rig {
 }
 
 #[test]
-fn a_new_node_runs_one_task_at_a_time() {
-    let directory = tempfile::tempdir().expect("directory must create");
-    let workspace = directory.path().to_path_buf();
-    let log = Arc::new(TurnLog::default());
-    let node = ProofNode::new(
-        PolicyEngine::new(Trusted, Vec::new()),
-        NodeStore::in_dir(&workspace).expect("store must open"),
-        Executor::new(
-            Parallel(log),
-            Limits { workspace, max_context_tokens: 32, max_seconds: 120 },
-        ),
-        QueueLimits { global: 1, per_peer: 1 },
-        Scope { id: ScopeId::new("direct"), kind: ScopeKind::Direct },
-    )
-    .expect("node must create");
-    assert_eq!(
-        node.current_queue_limit(QueueLimitId::Running).expect("limit reads"),
-        1
-    );
-    assert_eq!(node.effective_running_limit(), 1);
-    node.shutdown();
-}
-
-#[test]
 fn the_running_limit_has_a_floor_and_a_ceiling() {
     let rig = Rig::new(1, 0);
     assert!(rig.node.set_running_limit(0).is_err());

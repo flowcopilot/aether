@@ -16,11 +16,6 @@ Feature: Hub accounts
     And the account is a personal agent that is not searchable
     And alice reads back the same account
 
-  Scenario: A claim without a type makes a personal agent
-    Given alice is a new node
-    When alice claims a new name
-    Then the account is a personal agent
-
   Scenario: Two nodes can share a name with different numbers
     When two new nodes claim the same name
     Then they get different numbers

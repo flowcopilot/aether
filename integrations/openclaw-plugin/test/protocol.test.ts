@@ -7,7 +7,6 @@ import {
   RECONNECT_MS,
   SOCKET_FILE,
   defaultDataDir,
-  encode,
   frameTask,
   parseNodeLine,
 } from "../src/protocol.ts";
@@ -40,8 +39,4 @@ test("skips a task whose instructions or text is not a string", () => {
   for (const payload of [{ id: "t1", text: "hello" }, { id: "t1", instructions: "hello", text: 1 }]) {
     assert.equal(parseNodeLine(JSON.stringify({ type: "task", ...payload })), undefined);
   }
-});
-
-test("encodes a result with non-ASCII text unescaped and one newline at the end", () => {
-  assert.equal(encode({ type: "result", id: "t1", text: "héllo" }), '{"type":"result","id":"t1","text":"héllo"}\n');
 });

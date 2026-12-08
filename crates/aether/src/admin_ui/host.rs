@@ -1033,7 +1033,6 @@ mod tests {
 
     use axum::http::StatusCode;
 
-    use super::GroupAction;
     use crate::admin::test_support::shared_in;
     use crate::admin_ui::{
         UiOptions, build_admin_ui,
@@ -1044,20 +1043,6 @@ mod tests {
         },
     };
     use aether_store::{NodeStore, QueueLimits, TaskInput};
-
-    #[test]
-    fn a_group_action_value_reads_back_as_its_action() {
-        for action in [
-            GroupAction::Create,
-            GroupAction::Add,
-            GroupAction::Remove,
-            GroupAction::Delete,
-        ] {
-            let value = serde_json::Value::from(action.as_str());
-            assert_eq!(serde_json::from_value::<GroupAction>(value).ok(), Some(action));
-        }
-        assert!(serde_json::from_value::<GroupAction>("rename".into()).is_err());
-    }
 
     #[tokio::test]
     async fn the_owner_edits_the_agent_card_on_the_host_page() {

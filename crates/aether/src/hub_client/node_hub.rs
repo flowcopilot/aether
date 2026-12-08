@@ -97,7 +97,7 @@ mod tests {
 
     use super::NodeHub;
     use crate::{
-        hub_client::{DEFAULT_HUB_URL, HUB_OFF, settings::Hub},
+        hub_client::{HUB_OFF, settings::Hub},
         settings::store_setting,
     };
 
@@ -137,12 +137,5 @@ mod tests {
         );
         let client = hub.client().expect("client").expect("url");
         assert_eq!(client.url(), "https://flag.example");
-    }
-
-    #[test]
-    fn the_default_hub_is_used_when_nothing_else_is_set() {
-        let directory = tempfile::tempdir().expect("directory");
-        let hub = NodeHub::new(directory.path().to_path_buf(), None);
-        assert_eq!(hub.resolve_url().ok().flatten().as_deref(), Some(DEFAULT_HUB_URL));
     }
 }

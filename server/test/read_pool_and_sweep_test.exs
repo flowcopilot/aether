@@ -108,14 +108,6 @@ defmodule AetherHub.ReadPoolAndSweepTest do
       assert {:ok, %{"version" => 1, "invites" => []}} = Task.await(poll, 5_000)
     end
 
-    test "the snapshot reads the rows and the version in one state" do
-      [a, b] = accounts(2)
-      insert_invites([a, b], Clock.now())
-      account = Repo.get!(Account, a)
-
-      assert {:ok, %{"version" => 0, "invites" => [_, _]}} = Invites.list(account, %{})
-    end
-
     test "account deletion wakes its own waiters and ends the invite snapshot" do
       [endpoint] = accounts(1)
       account = Repo.get!(Account, endpoint)

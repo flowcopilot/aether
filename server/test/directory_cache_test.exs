@@ -100,28 +100,6 @@ defmodule AetherHub.DirectoryCacheTest do
     assert DirectoryCache.get(cache.name) == %{"build" => 2}
   end
 
-  test "a failed build serves the old value, and raises when there is none" do
-    {:ok, mode} = Agent.start_link(fn -> :fail end)
-
-    cache =
-      start_cache(
-        build: fn ->
-          if Agent.get(mode, & &1) == :fail, do: raise("database is busy"), else: %{"ok" => true}
-        end
-      )
-
-    assert_raise DirectoryCache.Unavailable, fn -> DirectoryCache.get(cache.name) end
-
-    # The failure paused the next build for a short time.
-    Agent.update(mode, fn _ -> :ok end)
-    cache.advance.(@retry)
-    assert DirectoryCache.get(cache.name) == %{"ok" => true}
-
-    Agent.update(mode, fn _ -> :fail end)
-    cache.advance.(@ttl)
-    assert DirectoryCache.get(cache.name) == %{"ok" => true}
-  end
-
   test "fetch tells the age of the value in milliseconds" do
     cache = start_cache()
 

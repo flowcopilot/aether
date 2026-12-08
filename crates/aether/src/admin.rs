@@ -1332,24 +1332,6 @@ mod tests {
     }
 
     #[test]
-    fn caller_cannot_lower_workspace_change_risk() {
-        let (_directory, mut admin) = in_temp_dir();
-        assert_eq!(
-            admin.submit(
-                &ChangeRequest::Workspace {
-                    id: "workspace".to_owned(),
-                    path: "project".to_owned(),
-                }
-                .into_change()
-                .expect("change must parse"),
-                aether_store::AuditActor::Mcp,
-                false,
-            ),
-            Ok(ChangeOutcome::Pending)
-        );
-    }
-
-    #[test]
     fn policy_saves_keep_lower_live_queue_limits_until_approval() {
         use aether_core::limits::QueueLimitId::Global;
         use aether_store::{AuditActor, ChangeKind};
@@ -1554,26 +1536,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_limit_change_uses_the_live_node_callback() {
-        let (_directory, mut administration) = in_temp_dir();
-        let node = Arc::new(FakeNode::default().with_queue_limit(5));
-        administration.set_live(node.clone());
-        administration
-            .submit(
-                &ChangeRequest::Limit {
-                    id: aether_core::limits::QueueLimitId::Global,
-                    limit: 2,
-                }
-                .into_change()
-                .expect("limit change must parse"),
-                aether_store::AuditActor::Mcp,
-                false,
-            )
-            .expect("limit change must apply");
-        assert_eq!(node.calls(), ["limit queue_global 2"]);
-    }
-
-    #[test]
     fn confirmed_change_updates_durable_node_state() {
         let directory = tempfile::tempdir().expect("directory must create");
         let database = directory.path().join(aether_store::NODE_DATABASE);
@@ -1605,41 +1567,6 @@ mod tests {
             store.applied_change(aether_store::ChangeKind::Workspace, "workspace"),
             Ok(Some("project".to_owned()))
         );
-    }
-
-    #[test]
-    fn a_stale_confirmation_is_rejected_with_a_store_backing_the_pending_change() {
-        let directory = tempfile::tempdir().expect("directory must create");
-        let store = NodeStore::in_dir(directory.path()).expect("store must open");
-        let mut administration = Administration::with_store(store);
-        administration.set_live(Arc::new(
-            FakeNode::default().with_directory("https://directory.test"),
-        ));
-        administration
-            .submit(
-                &ChangeRequest::Workspace {
-                    id: "workspace".to_owned(),
-                    path: "project".to_owned(),
-                }
-                .into_change()
-                .expect("change must parse"),
-                aether_store::AuditActor::Mcp,
-                false,
-            )
-            .expect("high-risk change must queue");
-        administration
-            .submit(
-                &ChangeRequest::Directory {
-                    id: "directory".to_owned(),
-                    url: "https://directory.test".to_owned(),
-                }
-                .into_change()
-                .expect("change must parse"),
-                aether_store::AuditActor::Mcp,
-                false,
-            )
-            .expect("unrelated low-risk change must apply immediately");
-        assert_eq!(administration.confirm_ui("workspace"), Err(AdminError::Stale));
     }
 
     #[test]

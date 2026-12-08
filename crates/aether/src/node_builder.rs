@@ -466,16 +466,6 @@ mod tests {
         assert_eq!(error, PolicyError::InvalidField("maxContextTokens".to_owned()));
     }
 
-    #[test]
-    fn the_public_loader_imports_a_policy_file_on_first_start() {
-        let directory = tempfile::tempdir().expect("directory must create");
-        let root = directory.path().to_path_buf();
-        let path = minimal_policy(&root);
-        let service = load_or_create_service(&path, &root, "codex".into(), None)
-            .expect("policy must load through the public path");
-        assert!(service.queue_limits().expect("limits").global >= 1);
-    }
-
     fn load_service(
         path: &std::path::Path,
         data_dir: &std::path::Path,

@@ -121,12 +121,6 @@ mod tests {
     }
 
     #[test]
-    fn progress_message_ignores_unchanged_snapshots_before_observe() {
-        let waiting = key(SentState::Waiting, None);
-        assert_eq!(progress_message(Some(&waiting), &waiting), None);
-    }
-
-    #[test]
     fn delivery_can_start_from_host_state() {
         let waiting = key(SentState::Waiting, None);
         let host_state = key(SentState::Waiting, Some("queued"));

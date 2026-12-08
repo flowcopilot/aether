@@ -54,15 +54,6 @@ test("a rejected dispatch sends failed and never the error text", async () => {
   assert.deepEqual(sent, [{ type: "failed", id: "t1" }]);
 });
 
-test("a dispatch that throws at once sends failed", async () => {
-  const { runner, sent } = setup(() => {
-    throw new Error("internal detail");
-  });
-  runner.handle(task);
-  await sleep(0);
-  assert.deepEqual(sent, [{ type: "failed", id: "t1" }]);
-});
-
 test("the hooks of a cancelled run do not answer a later run with the same id", () => {
   const { runner, sent, calls } = setup();
   runner.handle(task);

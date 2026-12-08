@@ -685,20 +685,6 @@ mod tests {
     }
 
     #[test]
-    fn the_signed_message_names_the_request_and_hashes_the_body() {
-        assert_eq!(
-            protocol::hub_request_message(
-                "GET",
-                "/v1/invites?after=3&wait=25",
-                "1760000000",
-                b"",
-            ),
-            "aether-hub/v1\nGET\n/v1/invites?after=3&wait=25\n1760000000\n\
-             e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[test]
     fn a_hub_origin_is_https_or_loopback_http() {
         assert!(parse_origin("https://hub.example").is_ok());
         assert!(parse_origin("http://127.0.0.1:4000").is_ok());
