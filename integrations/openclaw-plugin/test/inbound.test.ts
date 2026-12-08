@@ -9,8 +9,9 @@ import type { AgentMessage } from "../src/protocol.ts";
 // inbound.ts uses. `run` plays the part of the agent turn: it calls the
 // delivery and reply hooks that dispatch passes in.
 type Run = (params: any) => Promise<void> | void;
+type Script = { ingress?: string; dispatchKind?: string; run?: Run; waitForIngress?: Promise<void> };
 
-function fakeRuntime(script: { ingress?: string; dispatchKind?: string; run?: Run } = {}) {
+function fakeRuntime(script: Script = {}) {
   const calls = {
     resolveStable: [] as any[],
     buildContext: [] as any[],
@@ -21,6 +22,7 @@ function fakeRuntime(script: { ingress?: string; dispatchKind?: string; run?: Ru
       ingress: {
         resolveStable: async (params: any) => {
           calls.resolveStable.push(params);
+          await script.waitForIngress;
           return { ingress: { admission: script.ingress ?? "dispatch" } };
         },
       },
@@ -64,7 +66,7 @@ const task = { type: "task" as const, id: "t1", instructions: "Be brief.", text:
 
 // Runs one task through the real TaskRunner, so the test sees the messages
 // that would go to the node.
-async function runTask(script: { ingress?: string; dispatchKind?: string; run?: Run } = {}) {
+async function runTask(script: Script = {}) {
   const { channelRuntime, calls } = fakeRuntime(script);
   const routeCalls: any[] = [];
   const sent: AgentMessage[] = [];
@@ -182,4 +184,14 @@ test("a cancel aborts the agent run of its task", async () => {
   assert.equal(signal.aborted, false);
   runner.handle({ type: "cancel", id: "t1" });
   assert.equal(signal.aborted, true);
+});
+
+test("a task cancelled during ingress does not start an agent run", async () => {
+  const ingress = Promise.withResolvers<void>();
+  const { runner, sent, calls } = await runTask({ waitForIngress: ingress.promise });
+  runner.handle({ type: "cancel", id: "t1" });
+  ingress.resolve();
+  await sleep(0);
+  assert.deepEqual(sent, [{ type: "cancelled", id: "t1" }]);
+  assert.equal(calls.dispatch.length, 0);
 });

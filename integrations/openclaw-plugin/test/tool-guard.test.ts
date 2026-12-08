@@ -35,7 +35,11 @@ test("matches allowed tool names exactly", () => {
 
 test("allows every tool outside Aether sessions", () => {
   assert.deepEqual(
-    decideToolCall({ channel: "telegram", sessionKey: "agent:main:main", toolName: "exec", allowedTools: [] }),
+    decideToolCall({ sessionKey: "agent:aether:telegram:default:direct:t1", toolName: "exec", allowedTools: [] }),
     { block: false },
   );
+});
+
+test("blocks a tool when no call provenance is available", () => {
+  assert.deepEqual(decideToolCall({ toolName: "exec", allowedTools: [] }), { block: true, reason });
 });

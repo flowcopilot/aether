@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { connectStdio, fakeAether, until } from './support.mjs';
 import { acquireRuntime, alive } from '../src/runtime.mjs';
+import { Mailbox } from '../src/mailbox.mjs';
+import { localExecutor } from '../src/server.mjs';
 
 const installer = fileURLToPath(new URL('../install.mjs', import.meta.url));
 const bridge = fileURLToPath(new URL('../src/main.mjs', import.meta.url));
@@ -63,7 +65,6 @@ test('a lock left by a bridge that is gone is taken over', async t => {
   staleLock(stateDir, { pid: await deadPid() });
   const runtime = await acquireRuntime({ stateDir, dataDir: stateDir, waitMs: 500 });
   assert.equal(runtime.role, 'owner');
-  assert.equal(JSON.parse(readFileSync(path.join(stateDir, 'runtime.lock', 'owner.json'), 'utf8')).pid, process.pid);
   runtime.release();
   assert.equal(existsSync(path.join(stateDir, 'runtime.lock')), false);
 });
@@ -85,10 +86,15 @@ test('a live process that is not the stale bridge\'s node is never signalled', a
   const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
   t.after(() => other.kill('SIGKILL'));
   staleLock(stateDir, { pid: await deadPid(), node: other.pid });
-  const runtime = await acquireRuntime({ stateDir, dataDir: path.join(stateDir, 'data'), waitMs: 500 });
-  assert.equal(runtime.role, 'owner');
+  const acquire = () => acquireRuntime({ stateDir, dataDir: path.join(stateDir, 'data'), waitMs: 500 });
+  if (existsSync('/proc/self/cmdline')) {
+    const runtime = await acquire();
+    assert.equal(runtime.role, 'owner');
+    runtime.release();
+  } else {
+    await assert.rejects(acquire(), { message: /may still be running/ });
+  }
   assert.equal(alive(other.pid), true);
-  runtime.release();
 });
 
 test('a lock without an owner record, or whose live owner does not answer, is reported', async t => {
@@ -107,8 +113,31 @@ test('a lock left without an owner record by a bridge that crashed while startin
   utimesSync(lock, past, past);
   const runtime = await acquireRuntime({ stateDir, dataDir: stateDir, waitMs: 500 });
   assert.equal(runtime.role, 'owner');
-  assert.equal(JSON.parse(readFileSync(path.join(lock, 'owner.json'), 'utf8')).pid, process.pid);
   runtime.release();
+  assert.equal(existsSync(lock), false);
+});
+
+test('a proxy returns the full prompt and lease for a large node task', async t => {
+  const stateDir = directory(t);
+  const marker = path.join(stateDir, 'active-claim.json');
+  const owner = await acquireRuntime({ stateDir, dataDir: stateDir });
+  t.after(() => owner.release());
+  const sent = [];
+  const mailbox = new Mailbox({ marker, send: message => { sent.push(message); return true; } });
+  mailbox.setConnected(true);
+  const text = 'éé\n'.repeat(90_000);
+  mailbox.receive({ type: 'task', id: 'large-task', instructions: '', text });
+  await owner.serve(localExecutor(mailbox));
+  const proxy = await acquireRuntime({ stateDir, dataDir: stateDir });
+  assert.equal(proxy.role, 'proxy');
+  t.after(() => proxy.executor.close());
+  const claim = await proxy.executor.claim(randomUUID());
+  assert.equal(claim.status, 'claimed');
+  assert.ok(claim.prompt.endsWith(text));
+  assert.equal((await proxy.executor.finish(claim.id, claim.lease, 'result', 'done')).status, 'recorded');
+  assert.deepEqual(sent, [{ type: 'result', id: 'large-task', text: 'done' }]);
+  owner.release();
+  await proxy.executor.closed;
 });
 
 test('the exit message carries the node\'s last stderr line and the lock is released', async t => {

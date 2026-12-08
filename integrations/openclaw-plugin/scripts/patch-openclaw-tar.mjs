@@ -1,9 +1,22 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, realpath, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 
-const openclaw = new URL("../package.json", import.meta.resolve("openclaw"));
+// Only patch the private, pinned development installation. Never resolve a
+// copy from the host application's package tree.
+const openclaw = new URL("../node_modules/openclaw/package.json", import.meta.url);
+const checkout = await realpath(new URL("..", import.meta.url));
+if (await realpath(openclaw) !== join(checkout, "node_modules", "openclaw", "package.json")) {
+  throw new Error("The archive patch requires a local OpenClaw installation from npm ci.");
+}
 const version = JSON.parse(await readFile(openclaw, "utf8")).version;
 if (version !== "2026.10.10") {
   throw new Error(`Review the Tar compatibility patch for OpenClaw ${version}`);
+}
+const requireFromOpenClaw = createRequire(openclaw);
+const tar = JSON.parse(await readFile(requireFromOpenClaw.resolve("tar/package.json"), "utf8"));
+if (tar.version !== "8.0.2") {
+  throw new Error(`The archive patch requires the development lockfile's Tar 8.0.2. Found ${tar.version}.`);
 }
 
 const worker = new URL("dist/worker-bundle-archive-CrciIVDQ.mjs", openclaw);

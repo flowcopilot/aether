@@ -51,9 +51,9 @@ hermes tools enable aether --platform cli
 hermes tools enable aether --platform telegram   # or any other platform
 ```
 
-Hermes turns on a plugin toolset on every platform by default, the `aether`
-platform too. Then the tasks of other people can send tasks with your
-access. Turn the send tools off for the `aether` platform:
+The plugin blocks the caller tools in inbound Aether tasks. Hermes can
+still list the tools when it builds a toolset before a task starts. To hide
+them from those tasks, turn the toolset off for the `aether` platform:
 
 ```yaml
 platform_toolsets:

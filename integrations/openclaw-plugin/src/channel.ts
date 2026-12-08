@@ -76,11 +76,13 @@ function bindingAgentIds(cfg: OpenClawConfig): string[] {
 
 function sandboxMode(cfg: OpenClawConfig, agentId: string): unknown {
   const agents: unknown = (cfg as { agents?: unknown }).agents;
-  if (!isRecord(agents) || !isRecord(agents.entries)) {
+  if (!isRecord(agents)) {
     return undefined;
   }
-  const entry = agents.entries[agentId];
-  return isRecord(entry) && isRecord(entry.sandbox) ? entry.sandbox.mode : undefined;
+  const entry = isRecord(agents.entries) ? agents.entries[agentId] : undefined;
+  const defaults = isRecord(agents.defaults) ? agents.defaults.sandbox : undefined;
+  return (isRecord(entry) && isRecord(entry.sandbox) ? entry.sandbox.mode : undefined) ??
+    (isRecord(defaults) ? defaults.mode : undefined);
 }
 
 export const aetherChannelPlugin = createChatChannelPlugin<AetherAccount>({
@@ -161,20 +163,31 @@ export const aetherChannelPlugin = createChatChannelPlugin<AetherAccount>({
   security: {
     collectWarnings: ({ cfg }) => {
       const warnings: string[] = [];
-      const agentIds = bindingAgentIds(cfg);
+      const account = resolveAccount(cfg);
+      if (!account.configured || !account.enabled) {
+        return warnings;
+      }
+      const agentIds = new Set(bindingAgentIds(cfg));
+      const route = resolveAgentRoute({ cfg, channel: CHANNEL_ID, accountId: account.accountId });
+      if (!agentIds.has(route.agentId)) {
+        warnings.push(
+          `The Aether channel can run tasks in the default agent "${route.agentId}". Add an Aether channel binding to a dedicated agent.`,
+        );
+        agentIds.add(route.agentId);
+      }
       for (const agentId of agentIds) {
-        const mode = sandboxMode(cfg, agentId);
-        if (mode === undefined || mode === "off") {
+        if (sandboxMode(cfg, agentId) !== "all") {
           warnings.push(
-            `The Aether channel runs tasks in agent "${agentId}" without a sandbox. Set agents.entries.${agentId}.sandbox.mode to "all".`,
+            `The Aether channel does not require a sandbox for every task in agent "${agentId}". Set agents.entries.${agentId}.sandbox.mode to "all".`,
           );
         }
       }
       const tools: unknown = (cfg as { tools?: unknown }).tools;
       const sessions = isRecord(tools) && isRecord(tools.sessions) ? tools.sessions : undefined;
-      if (agentIds.length > 0 && sessions?.visibility === "all") {
+      const visibility = sessions?.visibility;
+      if (visibility !== "self" && visibility !== "tree" && visibility !== "agent") {
         warnings.push(
-          'tools.sessions.visibility is "all". Aether task agents can then read every session. Set it to "self".',
+          'tools.sessions.visibility defaults to "all". Set it to "self" to restrict Aether task agents to their own sessions.',
         );
       }
       return warnings;

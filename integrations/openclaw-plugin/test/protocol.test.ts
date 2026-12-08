@@ -36,13 +36,10 @@ test("a task is framed as the contract shows", () => {
   }
 });
 
-test("parses a task and defaults a missing instructions or text to empty strings", () => {
-  assert.deepEqual(parseNodeLine('{"type":"task","id":"t1"}'), {
-    type: "task",
-    id: "t1",
-    instructions: "",
-    text: "",
-  });
+test("skips a task whose instructions or text is not a string", () => {
+  for (const payload of [{ id: "t1", text: "hello" }, { id: "t1", instructions: "hello", text: 1 }]) {
+    assert.equal(parseNodeLine(JSON.stringify({ type: "task", ...payload })), undefined);
+  }
 });
 
 test("encodes a result with non-ASCII text unescaped and one newline at the end", () => {

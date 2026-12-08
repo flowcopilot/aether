@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
 from typing import Any, Optional
@@ -17,6 +18,19 @@ from .mcp_client import McpError, call_tool, list_tools
 logger = logging.getLogger(__name__)
 
 _MCP_NAME = re.compile(r"\baether\.([a-z_]+)\.([a-z_]+)\b")
+inbound_aether: ContextVar[bool] = ContextVar("aether_inbound_task", default=False)
+
+
+def _is_inbound() -> bool:
+    if inbound_aether.get():
+        return True
+    try:
+        from gateway.session_context import get_session_env
+    except ImportError:
+        # Older gateways bind the platform in the environment. The adapter's
+        # context marker above also identifies turns on those versions.
+        return os.environ.get("HERMES_SESSION_PLATFORM") == "aether"
+    return get_session_env("HERMES_SESSION_PLATFORM") == "aether"
 
 
 def hermes_name(mcp_name: str) -> str:
@@ -51,6 +65,8 @@ def _parameters(schema: Any) -> Any:
 
 
 def _handler(settings, mcp_tool: str, args: dict, **_: Any) -> str:
+    if _is_inbound():
+        return json.dumps({"error": "Caller tools are not allowed in Aether tasks."})
     try:
         is_error, text = call_tool(settings.command(), mcp_tool, args or {})
     except McpError as error:
@@ -74,7 +90,7 @@ def register_tools(ctx, settings) -> None:
             schema={"name": name, "description": description, "parameters": parameters},
             handler=partial(_handler, settings, tool["name"]),
             description=description,
-            check_fn=settings.tools_available,
+            check_fn=lambda: not _is_inbound() and settings.tools_available(),
         )
 
 

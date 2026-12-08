@@ -42,11 +42,14 @@ export function parseNodeLine(line: string): NodeMessage | undefined {
     return undefined;
   }
   if (message.type === "task") {
+    if (typeof message.instructions !== "string" || typeof message.text !== "string") {
+      return undefined;
+    }
     return {
       type: "task",
       id: message.id,
-      instructions: asString(message.instructions),
-      text: asString(message.text),
+      instructions: message.instructions,
+      text: message.text,
     };
   }
   if (message.type === "cancel") {
@@ -75,8 +78,4 @@ export function socketPath(dataDir: string): string {
 // leading "/" in the task text can never start a slash command.
 export function frameTask(instructions: string, text: string): string {
   return `${FRAME_HEADER}\n${instructions.trim()}\n${FRAME_SEPARATOR}\n${text}`;
-}
-
-function asString(value: unknown): string {
-  return typeof value === "string" ? value : "";
 }
