@@ -59,9 +59,6 @@ services:
     environment:
       <<: *model-env
       MOCK_MODEL_URL: http://model-alice:4010/v1
-    ports:
-      - "127.0.0.1:8441:8441"   # Aether node page
-      - "127.0.0.1:9119:9119"   # Hermes dashboard
     volumes:
       - alice:/var/lib/aether
     depends_on: [model-alice]
@@ -78,11 +75,8 @@ services:
     environment:
       <<: *model-env
       MOCK_MODEL_URL: http://model-bob:4010/v1
-    ports:
-      - "127.0.0.1:8442:8442"   # Aether node page
-      - "127.0.0.1:18789:18789" # OpenClaw Control UI
     volumes:
-      - bob:/root/.aether
+      - bob:/home/node/.aether
     depends_on: [model-bob]
 
 volumes:

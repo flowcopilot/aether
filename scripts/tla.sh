@@ -11,14 +11,30 @@ jar="$root/target/tla/tla2tools-$version.jar"
 
 if [ ! -f "$jar" ]; then
   mkdir -p "$(dirname "$jar")"
-  curl -sSfL -o "$jar.part" \
+  part="$(mktemp "$jar.XXXXXXXX")"
+  trap 'rm -f "$part"' EXIT
+  trap 'exit 1' HUP INT TERM
+  curl -sSfL -o "$part" \
     "https://github.com/tlaplus/tlaplus/releases/download/$version/tla2tools.jar"
-  echo "$sha256  $jar.part" | shasum -a 256 -c - >/dev/null
-  mv "$jar.part" "$jar"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum < "$part")"
+  else
+    actual="$(shasum -a 256 < "$part")"
+  fi
+  if [ "${actual%% *}" != "$sha256" ]; then
+    echo "TLC download checksum does not match" >&2
+    exit 1
+  fi
+  mv "$part" "$jar"
+  trap - EXIT HUP INT TERM
 fi
 
 if [ "$#" -eq 0 ]; then
-  set -- $(cd "$root/specs" && ls *.cfg | sed 's/\.cfg$//')
+  for config in "$root"/specs/*.cfg; do
+    [ -f "$config" ] || continue
+    spec="${config##*/}"
+    set -- "$@" "${spec%.cfg}"
+  done
 fi
 
 states="$root/target/tla/states"

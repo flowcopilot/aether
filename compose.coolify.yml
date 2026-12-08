@@ -9,8 +9,10 @@
 # on /relay, which the proxy passes through.
 services:
   relay:
-    # Same version as the iroh client in the aether crates.
-    image: n0computer/iroh-relay:v1.1.0
+    # Build with the patched and locked relay dependencies.
+    build:
+      context: .
+      dockerfile: Dockerfile.relay
     restart: unless-stopped
     environment:
       # Coolify routes the service's domain to this port.
@@ -19,7 +21,7 @@ services:
     command:
       - |
         printf 'http_bind_addr = "[::]:3340"\nenable_metrics = false\n' > /tmp/relay.toml
-        exec /iroh-relay --config-path /tmp/relay.toml
+        exec /usr/local/bin/iroh-relay --config-path /tmp/relay.toml
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3340/healthz"]
       interval: 30s

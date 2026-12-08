@@ -26,13 +26,13 @@
     "ownership": "explicit",
     "defaults": { "model": { "primary": "mock/mock-model" }, "systemAgent": { "agentId": "main" } },
     "entries": {
-      "main": { "workspace": "/root/.openclaw/workspace" },
+      "main": { "workspace": "/home/node/.openclaw/workspace" },
       "aether": {
-        "workspace": "/root/.openclaw/workspace-aether",
+        "workspace": "/home/node/.openclaw/workspace-aether",
         "tools": { "profile": "minimal", "deny": ["aether__*", "group:plugins"] }
       }
     }
   },
   "bindings": [{ "agentId": "aether", "match": { "channel": "aether" } }],
-  "channels": { "aether": { "enabled": true, "dataDir": "/root/.aether/host" } }
+  "channels": { "aether": { "enabled": true, "dataDir": "/home/node/.aether/host" } }
 }

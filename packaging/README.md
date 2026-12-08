@@ -1,9 +1,9 @@
 # Release packages
 
 `.github/workflows/release.yml` builds native binaries on Linux and macOS,
-for x86-64 and Arm64. Pull requests that change Rust or packaging files run
-the same build and package checks, and check that their commits follow
-[Conventional Commits](https://www.conventionalcommits.org/).
+for Linux x86-64, Linux Arm64, and macOS Arm64. The pull request job
+builds the Linux x86-64 binary and checks its help output. The release
+job runs the full build and package checks.
 
 ## Make a release
 
@@ -25,13 +25,13 @@ the tag to `main`. The workflow then builds that tag. If a later job fails,
 the tag stays: fix the cause and release the next patch version, or delete the
 tag and its version commit before you run the workflow again.
 
-The release builds all four binaries with Rust 1.98.0 and `--locked`. Each
+The release builds three binaries with Rust 1.98.0 and `--locked`. Each
 binary must pass `--help` before packaging. CI also installs the binary with Cargo, extracts and runs each
 archive, then installs and runs each Debian package. `dpkg-shlibdeps`
 sets the Debian shared-library requirements from the built binary.
 
 After all builds pass, CI creates `SHA256SUMS` and `aether.rb`. It then
-publishes a GitHub release with four archives, two Debian packages, the
+publishes a GitHub release with three archives, two Debian packages, the
 formula, and the checksums. The tag must match the Cargo workspace version.
 Do not push `v*` tags by hand; the workflow does not start on a tag. Only stable versions in the form `MAJOR.MINOR.PATCH` are supported.
 The workflow does not sign or notarize binaries.
@@ -85,7 +85,7 @@ python3 scripts/release.py package --target aarch64-apple-darwin --binary path/t
 ```
 
 Linux packaging also needs `dpkg-dev`. Use the correct target for the binary.
-After all four archives and both Debian packages are in `target/dist`:
+After all three archives and both Debian packages are in `target/dist`:
 
 ```sh
 python3 scripts/release.py finalize

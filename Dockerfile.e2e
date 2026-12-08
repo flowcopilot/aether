@@ -1,4 +1,4 @@
-FROM rust:1.98 AS build
+FROM rust:1.98-trixie AS build
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates openssl \
@@ -8,11 +8,16 @@ WORKDIR /workspace
 COPY . .
 RUN cargo build --release --locked -p aether
 
-FROM rust:1.98
+FROM debian:trixie-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates openssl \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /workspace/target/release/aether /usr/local/bin/aether
+RUN useradd --uid 1000 --create-home aether \
+ && install -d -o aether -g aether /state
+ENV HOME=/home/aether
+WORKDIR /state
+USER aether
 ENTRYPOINT ["aether"]

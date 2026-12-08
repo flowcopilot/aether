@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Build stage: compile a release.
 FROM hexpm/elixir:1.20.5-erlang-29.1.3-debian-trixie-20261123-slim AS build
 
@@ -8,7 +9,9 @@ RUN apt-get update \
 WORKDIR /app
 ENV MIX_ENV=prod
 
-RUN mix local.hex --force && mix local.rebar --force
+ADD --checksum=sha256:e4946e0906c5116dc2fabf80ea4831adab69137b43c8aa1aed719d2e91093122 \
+    https://github.com/erlang/rebar3/releases/download/3.28.1/rebar3 /tmp/rebar3
+RUN mix local.hex 2.8.0 --force && mix local.rebar rebar3 /tmp/rebar3 --force
 
 COPY mix.exs mix.lock ./
 RUN mix deps.get --only prod && mix deps.compile
@@ -19,7 +22,7 @@ COPY priv priv
 RUN mix compile --warnings-as-errors && mix release
 
 # Run stage: the release only, as a non-root user.
-FROM debian:trixie-20260824-slim
+FROM debian:trixie-20261123-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libstdc++6 openssl libncurses6 locales ca-certificates curl \
