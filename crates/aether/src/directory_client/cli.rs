@@ -25,6 +25,9 @@ pub enum Command {
     },
     Revoke {
         record: PathBuf,
+        /// Data directory of the node that signed the record.
+        #[usage(long)]
+        data_dir: Option<PathBuf>,
     },
     Sync {
         #[usage(long)]
@@ -78,13 +81,25 @@ pub async fn run(options: Options) -> ExitCode {
         Command::Search { capability } => {
             print_json(client.search(&capability).await, FAILED, FAILED)
         }
-        Command::Revoke { record } => {
+        Command::Revoke { record, data_dir } => {
             let Ok(record) = read_directory_record(&record) else {
                 eprintln!("aether: directory record is invalid");
                 return ExitCode::from(2);
             };
+            let data_dir = crate::data_dir::resolve_node_data_dir(data_dir);
+            let Ok(key) = crate::data_dir::DataDir::new(&data_dir).discovery_key()
+            else {
+                eprintln!("aether: discovery key cannot be read");
+                return ExitCode::from(2);
+            };
+            let Ok(revocation) =
+                crate::discovery::wire::WireRevocation::sign(&record, &key)
+            else {
+                eprintln!("aether: discovery key did not sign the record");
+                return ExitCode::from(2);
+            };
             let revoked = client
-                .revoke(&record)
+                .revoke(&revocation)
                 .await
                 .map(|()| serde_json::json!({ "event": "directory_record_revoked" }));
             print_json(revoked, FAILED, FAILED)

@@ -1,7 +1,7 @@
 ---
 source: crates/aether/tests/steps/cli/help.rs
-assertion_line: 37
-expression: spec
+assertion_line: 31
+expression: output
 ---
 name aether
 bin aether
@@ -182,6 +182,9 @@ cmd node {
             arg <CAPABILITY>
         }
         cmd revoke {
+            flag --data-dir help="Data directory of the node that signed the record." {
+                arg <DATA_DIR>
+            }
             flag "-h --help" help="Print help" action=help builtin=#true
             arg <RECORD>
         }

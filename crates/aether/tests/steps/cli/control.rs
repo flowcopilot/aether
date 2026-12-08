@@ -133,7 +133,10 @@ fn sync_fetched(world: &mut World, records: u32) {
 #[when("I revoke the test record in the directory")]
 async fn revoke_record(world: &mut World) {
     let mut command = directory(world);
-    command.arg("revoke").arg(world.cli.roster.record());
+    let signer = world.cli.root().join("directory-signer");
+    fs::create_dir(&signer).expect("signer directory must create");
+    fs::write(signer.join("discovery.key"), [7; 32]).expect("test key must write");
+    command.arg("revoke").arg(world.cli.roster.record()).arg("--data-dir").arg(signer);
     succeeds(command).await;
 }
 

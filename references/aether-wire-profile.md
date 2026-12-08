@@ -43,6 +43,8 @@ of UTF-8 JSON bytes. The length includes only the JSON bytes.
 The maximum frame size is 1,048,576 bytes. The maximum exchange size is
 4,194,304 bytes. A receiver must reject a larger declared size before it
 allocates the frame buffer. A sender must stop after 64 frames in one exchange.
+A scope ID can use up to 1,024 UTF-8 bytes. The executor does not store a
+successful result if its JSON text leaves insufficient room for frame metadata.
 
 Each JSON frame has these required fields:
 
@@ -108,9 +110,9 @@ omits it. A caller keeps polling with `lastEventSequence` set to
 snapshot's task status already looks terminal: the task can finish before
 every one of its events has been paged out, and a terminal-looking status on
 a truncated page is not proof that no events remain. Stopping on status alone
-silently drops the undelivered tail. A caller that accumulates every page's
-event frames, plus the final page's snapshot frame, sees the complete ordered
-journal for one polled task.
+silently drops the undelivered tail. The polling helper returns the
+ordered journal and final snapshot within its total frame and byte limits.
+If the limits are exceeded, it returns an error.
 
 ## Connection, time, and rate limits
 

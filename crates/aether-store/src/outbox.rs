@@ -144,8 +144,14 @@ impl NodeStore {
     }
 
     pub fn sent_task(&self, task_id: &str) -> Result<Option<SentTask>, StoreError> {
-        Ok(self
-            .connection
+        Self::sent_task_in(&self.connection, task_id)
+    }
+
+    fn sent_task_in(
+        connection: &rusqlite::Connection,
+        task_id: &str,
+    ) -> Result<Option<SentTask>, StoreError> {
+        Ok(connection
             .query_row_cached(
                 &format!("SELECT {SENT_COLUMNS} FROM sent_tasks WHERE task_id=?1"),
                 [task_id],
@@ -372,6 +378,21 @@ impl NodeStore {
         )?)
     }
 
+    /// Returns the active task as it was immediately before cancellation.
+    pub fn cancel_sent_snapshot(
+        &mut self,
+        task_id: &str,
+        now: i64,
+    ) -> Result<Option<SentTask>, StoreError> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let task = Self::sent_task_in(&tx, task_id)?.ok_or(StoreError::NotFound)?;
+        let changed = Self::cancel_sent_in(&tx, task_id, now)?;
+        tx.commit()?;
+        Ok(changed.then_some(task))
+    }
+
     /// Ends the sent task `task_id` as `cancelled` when it still waits or
     /// works. An ended task keeps its state.
     pub fn cancel_sent_task(
@@ -379,7 +400,15 @@ impl NodeStore {
         task_id: &str,
         now: i64,
     ) -> Result<bool, StoreError> {
-        let changed = self.connection.execute_cached(
+        Self::cancel_sent_in(&self.connection, task_id, now)
+    }
+
+    fn cancel_sent_in(
+        connection: &rusqlite::Connection,
+        task_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let changed = connection.execute_cached(
             &format!("UPDATE sent_tasks SET state=?3, updated_at=?2, finished_at=?2, next_attempt_at=?2, lease_until=NULL WHERE task_id=?1 AND {ACTIVE}", ACTIVE = ACTIVE.as_str()),
             params![task_id, now, SentState::Cancelled],
         )?;

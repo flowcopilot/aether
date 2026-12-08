@@ -20,7 +20,7 @@ pub struct SignedRecord {
 pub const RECORD_COLUMNS: &str = "scope_id,agent_id,record,expires_at";
 
 impl SignedRecord {
-    /// Reads the [`RECORD_COLUMNS`].
+    /// Reads the columns that hold a stored directory record.
     pub fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             scope_id: row.get(0)?,

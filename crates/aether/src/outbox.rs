@@ -170,24 +170,21 @@ pub fn cancel_sent(
     task_id: &str,
     now: i64,
 ) -> Result<Option<SentTask>, OutboxError> {
-    let store =
+    let mut store =
         crate::direct::open_store(data_dir).map_err(|_| OutboxError::Unavailable)?;
-    let Some(task) = store.sent_task(task_id).map_err(|_| OutboxError::Unavailable)?
+    let Some(task) = store
+        .cancel_sent_snapshot(task_id, now)
+        .map_err(|_| OutboxError::Unavailable)?
     else {
-        return Err(OutboxError::Unavailable);
-    };
-    if !task.state.is_active() {
         return Ok(None);
-    }
+    };
     // A waiting task with an attempt or a lease may be on its way to the host
     // now, so the host gets the Cancel frame too. A host that does not know
     // the task ignores the frame.
     let maybe_delivered = task.state == SentState::Working
         || task.attempts > 0
         || task.lease_until.is_some();
-    let wire = maybe_delivered.then(|| task.clone());
-    store.cancel_sent_task(task_id, now).map_err(|_| OutboxError::Unavailable)?;
-    Ok(wire)
+    Ok(maybe_delivered.then_some(task))
 }
 
 /// Sends one cancel frame for a task that was already delivered. The local

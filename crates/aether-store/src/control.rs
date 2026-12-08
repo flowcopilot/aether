@@ -83,7 +83,8 @@ impl ControlStore {
     }
 
     /// Keeps `record`, which `signing_key` signed, and its `event`, which
-    /// publishes or renews it.
+    /// publishes or renews it. The write fails if the record is no longer
+    /// the one the caller checked in `previous`.
     ///
     /// A record that does not expire after the last revocation of this
     /// agent ID and key is [`StoreError::InvalidState`]: it was public
@@ -93,11 +94,19 @@ impl ControlStore {
         record: &SignedRecord,
         signing_key: &[u8; 32],
         event: DirectoryEventType,
+        previous: Option<&SignedRecord>,
     ) -> Result<(), StoreError> {
         if event == DirectoryEventType::Revoked {
             return Err(StoreError::InvalidState);
         }
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current =
+            Self::signed_record_in(&transaction, &record.agent_id).optional()?;
+        if current.as_ref() != previous {
+            return Err(StoreError::DuplicateConflict);
+        }
         let revoked_through: Option<i64> = transaction
             .query_row_cached(
                 "SELECT revoked_through FROM directory_record_marks WHERE agent_id=?1 AND signing_key=?2",
@@ -121,16 +130,22 @@ impl ControlStore {
     }
 
     pub fn signed_record(&self, agent_id: &str) -> Result<SignedRecord, StoreError> {
-        self.connection
-            .query_row_cached(
-                &format!(
-                    "SELECT {RECORD_COLUMNS} FROM signed_records WHERE agent_id=?1 ORDER BY expires_at DESC LIMIT 1"
-                ),
-                [agent_id],
-                SignedRecord::from_row,
-            )
+        Self::signed_record_in(&self.connection, agent_id)
             .optional()?
             .ok_or(StoreError::NotFound)
+    }
+
+    fn signed_record_in(
+        connection: &Connection,
+        agent_id: &str,
+    ) -> rusqlite::Result<SignedRecord> {
+        connection.query_row_cached(
+            &format!(
+                "SELECT {RECORD_COLUMNS} FROM signed_records WHERE agent_id=?1 ORDER BY expires_at DESC LIMIT 1"
+            ),
+            [agent_id],
+            SignedRecord::from_row,
+        )
     }
 
     /// Removes the record of `agent_id`, which `signing_key` signed. No
@@ -138,31 +153,32 @@ impl ControlStore {
     /// published again.
     pub fn revoke_signed_record(
         &mut self,
-        agent_id: &str,
+        expected: &SignedRecord,
         signing_key: &[u8; 32],
     ) -> Result<(), StoreError> {
-        let transaction = self.connection.transaction()?;
-        let (scope_id, expires_at): (String, i64) = transaction
-            .query_row_cached(
-                "SELECT scope_id,expires_at FROM signed_records WHERE agent_id=?1 ORDER BY expires_at DESC LIMIT 1",
-                [agent_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let agent_id = &expected.agent_id;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = Self::signed_record_in(&transaction, agent_id)
             .optional()?
             .ok_or(StoreError::NotFound)?;
+        if current != *expected {
+            return Err(StoreError::InvalidState);
+        }
         transaction.execute_cached(
             "DELETE FROM signed_records WHERE agent_id=?1",
             [agent_id],
         )?;
         // A record from before the marks table has no mark yet.
-        mark_latest(&transaction, agent_id, signing_key, expires_at)?;
+        mark_latest(&transaction, agent_id, signing_key, current.expires_at)?;
         transaction.execute_cached(
             "UPDATE directory_record_marks SET revoked_through=latest_expires_at WHERE agent_id=?1 AND signing_key=?2",
             params![agent_id, signing_key],
         )?;
         transaction.execute_cached(
             "INSERT INTO directory_events(event_type,scope_id,agent_id,record,created_at) VALUES(?1,?2,?3,NULL,?4)",
-            params![DirectoryEventType::Revoked, scope_id, agent_id, now()],
+            params![DirectoryEventType::Revoked, current.scope_id, agent_id, now()],
         )?;
         transaction.commit()?;
         Ok(())
@@ -214,7 +230,9 @@ impl ControlStore {
         if id.is_empty() || scope_id.is_empty() || expires_at <= now() {
             return Err(StoreError::InvalidState);
         }
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure_scope(&transaction, scope_id, ScopeKind::Managed)?;
         transaction.execute_cached(
             "INSERT INTO managed_invitations(id,scope_id,token_hash,expires_at) VALUES(?1,?2,?3,?4)",
@@ -231,7 +249,9 @@ impl ControlStore {
     ) -> Result<(), StoreError> {
         let timestamp = now();
         member.check_new(timestamp)?;
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = transaction.execute_cached(
             "UPDATE managed_invitations SET redeemed_at=?1,redeemed_agent_id=?2 WHERE token_hash=?3 AND redeemed_at IS NULL AND expires_at>?1 AND scope_id=?4",
             params![timestamp, member.agent_id, token_hash, member.scope_id],
@@ -260,7 +280,9 @@ impl ControlStore {
             return Err(StoreError::InvalidState);
         }
         let timestamp = now();
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if transaction.execute_cached(
             "UPDATE managed_members SET revoked_at=?1 WHERE scope_id=?2 AND agent_id=?3 AND revoked_at IS NULL",
             params![timestamp, scope_id, agent_id],
@@ -364,12 +386,18 @@ mod tests {
                 &record("agent", expires_at),
                 key,
                 DirectoryEventType::Published,
+                store.signed_record("agent").ok().as_ref(),
             )
         };
         publish(&mut store, 20, &KEY).expect("the newer record must publish");
         // An older record of the owner replaces the newer one, as before.
         publish(&mut store, 10, &KEY).expect("the older record must publish");
-        store.revoke_signed_record("agent", &KEY).expect("record must revoke");
+        store
+            .revoke_signed_record(
+                &store.signed_record("agent").expect("active record"),
+                &KEY,
+            )
+            .expect("record must revoke");
         // Both were public, so neither comes back.
         assert_eq!(publish(&mut store, 10, &KEY), Err(StoreError::InvalidState));
         assert_eq!(publish(&mut store, 20, &KEY), Err(StoreError::InvalidState));
@@ -377,10 +405,20 @@ mod tests {
         assert_eq!(store.directory_events_after(0, 10).expect("events").len(), 3);
         // Another key has its own mark.
         publish(&mut store, 5, &[8; 32]).expect("another key must publish");
-        store.revoke_signed_record("agent", &[8; 32]).expect("record must revoke");
+        store
+            .revoke_signed_record(
+                &store.signed_record("agent").expect("active record"),
+                &[8; 32],
+            )
+            .expect("record must revoke");
         // Only the owner can sign a record that expires later.
         publish(&mut store, 21, &KEY).expect("a later record must publish");
-        store.revoke_signed_record("agent", &KEY).expect("record must revoke");
+        store
+            .revoke_signed_record(
+                &store.signed_record("agent").expect("active record"),
+                &KEY,
+            )
+            .expect("record must revoke");
         assert_eq!(publish(&mut store, 21, &KEY), Err(StoreError::InvalidState));
     }
 
@@ -392,7 +430,8 @@ mod tests {
             store.publish_signed_record(
                 &record("agent", 1),
                 &KEY,
-                DirectoryEventType::Revoked
+                DirectoryEventType::Revoked,
+                None,
             ),
             Err(StoreError::InvalidState)
         );
@@ -401,6 +440,7 @@ mod tests {
                 &record("agent", 1),
                 &KEY,
                 DirectoryEventType::Published,
+                None,
             )
             .expect("record must publish");
         store
@@ -408,6 +448,7 @@ mod tests {
                 &record("agent", 2),
                 &KEY,
                 DirectoryEventType::Renewed,
+                Some(&record("agent", 1)),
             )
             .expect("record must renew");
         drop(store);
@@ -418,7 +459,12 @@ mod tests {
             store.active_signed_records(2).expect("records must load"),
             Vec::new()
         );
-        store.revoke_signed_record("agent", &KEY).expect("record must revoke");
+        store
+            .revoke_signed_record(
+                &store.signed_record("agent").expect("active record"),
+                &KEY,
+            )
+            .expect("record must revoke");
         assert_eq!(store.signed_record("agent"), Err(StoreError::NotFound));
         assert_eq!(
             store

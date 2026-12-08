@@ -14,12 +14,25 @@ const DEFAULT_RELAY_URL: &str = "https://aether-relay.tudorandrei.xyz";
 /// in the owner's input.
 pub const RELAY_OFF: &str = "off";
 
-/// Whether `url` is a relay URL an owner may choose: an `http` or `https`
-/// URL with a host, in the form iroh reads.
+/// Whether `url` is a relay URL an owner may choose. Plain HTTP is only
+/// available for a locally hosted relay.
 #[must_use]
 pub fn valid_relay_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "https" | "http") && parsed.has_host()
+        let local = parsed.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        parsed.has_host()
+            && (parsed.scheme() == "https" || (parsed.scheme() == "http" && local))
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
     }) && url.parse::<iroh::RelayUrl>().is_ok()
 }
 

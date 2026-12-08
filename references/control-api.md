@@ -14,8 +14,12 @@ expired.
 that contain the capability.
 
 `DELETE /v1/records/{agentId}` revokes a record. The request body is a signed
-record for the same agent. The service verifies the signature and returns
-`204`. It returns `404` when no record exists.
+authorization with `agentId`, `expiresAt` (Unix seconds), and a hex
+`signature`. It uses the key of the current record. The signature covers
+the domain `aether/directory-revocation/v1`, the length-prefixed agent ID
+and current record signature, and the expiry as a big-endian unsigned
+64-bit integer. The authorization is valid for at most 60 seconds. The
+service returns `204` on success or `404` when no record exists.
 
 The first test uses a self-signed test record. Production nodes accept a record
 only when its signing key is pinned by a direct contact or trusted by the

@@ -47,6 +47,8 @@ jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_
 aws-lc-rs = "1.18.1"
 sha2 = "0.11.1"
 
+tempfile = "3.27.0"
+
 [dev-dependencies]
 assert_cmd = "2.2.2"
 cucumber = "0.23.0"
@@ -54,7 +56,6 @@ insta = "1.48.0"
 predicates = "3.1.4"
 rusqlite = "0.41.0"
 regex = "1.12.2"
-tempfile = "3.27.0"
 
 # Every product feature lives in `features/node/*.feature` at the repository
 # root. Cucumber prints the scenarios itself, so libtest is off.
@@ -65,5 +66,10 @@ harness = false
 [lints]
 workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31.3", features = ["fs", "socket", "user"] }
+
 [build-dependencies]
+sha2 = "0.11.1"
+topcoat-core = "0.10.0"
 topcoat = { version = "0.10.0", default-features = false, features = ["tailwind"] }

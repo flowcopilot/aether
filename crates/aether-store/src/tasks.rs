@@ -545,8 +545,17 @@ impl NodeStore {
         last_sequence: i64,
         limit: usize,
     ) -> Result<(Vec<TaskEvent>, bool), StoreError> {
+        Self::events_page_in(&self.connection, task_id, last_sequence, limit)
+    }
+
+    fn events_page_in(
+        connection: &rusqlite::Connection,
+        task_id: &str,
+        last_sequence: i64,
+        limit: usize,
+    ) -> Result<(Vec<TaskEvent>, bool), StoreError> {
         let fetch = sql_count(limit.saturating_add(1));
-        let mut statement = self.connection.prepare_cached(
+        let mut statement = connection.prepare_cached(
             "SELECT sequence,event_type FROM task_events WHERE task_id=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3",
         )?;
         let mut events = statement
@@ -563,7 +572,14 @@ impl NodeStore {
         &self,
         task_id: &str,
     ) -> Result<(TaskState, Option<String>), StoreError> {
-        self.connection
+        Self::task_snapshot_in(&self.connection, task_id)
+    }
+
+    fn task_snapshot_in(
+        connection: &rusqlite::Connection,
+        task_id: &str,
+    ) -> Result<(TaskState, Option<String>), StoreError> {
+        connection
             .query_row_cached(
                 "SELECT state,final_result FROM tasks WHERE id=?1",
                 [task_id],
@@ -586,8 +602,11 @@ impl NodeStore {
         last_sequence: i64,
         limit: usize,
     ) -> Result<(TaskState, Option<String>, Vec<TaskEvent>, bool), StoreError> {
-        let (state, result) = self.task_snapshot(task_id)?;
-        let (events, has_more) = self.events_page(task_id, last_sequence, limit)?;
+        let snapshot = self.connection.unchecked_transaction()?;
+        let (state, result) = Self::task_snapshot_in(&snapshot, task_id)?;
+        let (events, has_more) =
+            Self::events_page_in(&snapshot, task_id, last_sequence, limit)?;
+        snapshot.commit()?;
         Ok((state, result, events, has_more))
     }
 
@@ -616,7 +635,9 @@ impl NodeStore {
         task_id: &str,
         event_type: EventType,
     ) -> Result<(), StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         state(&tx, task_id)?;
         event(&tx, task_id, event_type)?;
         tx.commit()?;
@@ -644,7 +665,9 @@ impl NodeStore {
         expires_at: i64,
         skip: &[String],
     ) -> Result<Option<String>, StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let skipped = if skip.is_empty() {
             String::new()
         } else {
@@ -677,7 +700,9 @@ impl NodeStore {
         task_id: &str,
         execution_id: &str,
     ) -> Result<(), StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !lease_matches(&tx, task_id, execution_id)? {
             return Err(StoreError::NotFound);
         }
@@ -715,7 +740,9 @@ impl NodeStore {
         result: &str,
         result_expires_at: i64,
     ) -> Result<(), StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if state(&tx, task_id)? == TaskState::Cancelled {
             if !result.is_empty() {
                 event(&tx, task_id, EventType::Result)?;
@@ -745,7 +772,9 @@ impl NodeStore {
         &mut self,
         timestamp: i64,
     ) -> Result<usize, StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids = {
             let mut statement = tx.prepare_cached(&format!(
                 "SELECT id FROM tasks
@@ -821,7 +850,9 @@ impl NodeStore {
         execution_id: &str,
         next: TaskState,
     ) -> Result<(), StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if state(&tx, task_id)? == TaskState::Cancelled {
             return Ok(());
         }
@@ -834,19 +865,25 @@ impl NodeStore {
     }
 
     pub fn cancel(&mut self, task_id: &str) -> Result<(), StoreError> {
-        cancel(self.connection.transaction()?, task_id)
+        cancel(
+            self.connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?,
+            task_id,
+        )
     }
 
     /// Cancels the task that `caller_endpoint_id` sent as `task_id` in
     /// `scope_id`, and returns the ID of its row. The two IDs differ only
-    /// for a row that got its own ID (see [`own_ids`]).
+    /// when the store assigned the row a different ID.
     pub fn cancel_if_owned(
         &mut self,
         task_id: &str,
         caller_endpoint_id: &str,
         scope_id: &str,
     ) -> Result<String, StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (id, owner, scope): (String, String, String) = tx
             .query_row_cached(
                 "SELECT id,caller_endpoint_id,scope_id FROM tasks
@@ -887,7 +924,9 @@ impl NodeStore {
     }
 
     pub fn requeue_leased(&mut self, task_id: &str) -> Result<(), StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if state(&tx, task_id)? == TaskState::Leased {
             change(&tx, task_id, TaskState::Queued, EventType::Requeued)?;
             delete_lease(&tx, task_id)?;
@@ -907,7 +946,9 @@ impl NodeStore {
         &mut self,
         timestamp: i64,
     ) -> Result<Vec<String>, StoreError> {
-        let tx = self.connection.transaction()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids = {
             let mut statement = tx.prepare_cached(
                 "SELECT task_id FROM execution_leases WHERE expires_at<=?1",

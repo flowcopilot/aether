@@ -222,7 +222,7 @@ pub async fn sync_managed(
     let mut store = aether_store::NodeStore::in_dir(data_dir)?;
     let mut cursor = store.managed_cursor(control, scope_id)?;
     let mut changes = 0usize;
-    loop {
+    for _ in 0..wire::SYNC_PAGES {
         let events = client.events_after(scope_id, cursor).await?;
         if events.is_empty() {
             return Ok((cursor, changes));
@@ -247,6 +247,7 @@ pub async fn sync_managed(
             changes = changes.checked_add(1).ok_or(Failed)?;
         }
     }
+    Ok((cursor, changes))
 }
 
 pub async fn request_task(

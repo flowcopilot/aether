@@ -24,7 +24,7 @@ use crate::{
         DiscoveryError, validate_record,
         wire::{
             self, EVENT_PAGE, WireDirectoryEvent, WireManagedEvent, WireManagedRedeem,
-            WireRecord, route,
+            WireRecord, WireRevocation, route,
         },
     },
 };
@@ -32,6 +32,7 @@ use crate::{
 #[derive(Clone)]
 pub struct ControlService {
     store: Arc<Mutex<aether_store::ControlStore>>,
+    requests: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +47,10 @@ pub enum ControlError {
     NotFound,
     #[error("record is not later than a revoked record")]
     Revoked,
+    #[error("the record changed during the request")]
+    Changed,
+    #[error("control service is busy")]
+    Busy,
     #[error("control store error")]
     Store(#[from] aether_store::StoreError),
     #[error("control server error: {0}")]
@@ -66,7 +71,23 @@ impl ControlService {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ControlError> {
         Ok(Self {
             store: Arc::new(Mutex::new(aether_store::ControlStore::open(path)?)),
+            requests: Arc::new(tokio::sync::Semaphore::new(8)),
         })
+    }
+
+    async fn request<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(Self) -> Result<T, ControlError> + Send + 'static,
+    ) -> Result<T, ControlError> {
+        let permit = Arc::clone(&self.requests)
+            .try_acquire_owned()
+            .map_err(|_| ControlError::Busy)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            operation(self)
+        })
+        .await
+        .map_err(|_| ControlError::Server("control request stopped".to_owned()))?
     }
 
     pub fn publish(&self, wire: &WireRecord) -> Result<bool, ControlError> {
@@ -74,17 +95,19 @@ impl ControlService {
         validate_record(&record)?;
         let timestamp = now();
         let mut store = self.store()?;
-        let is_renewal = match store.signed_record(&wire.agent_id) {
+        let previous = match store.signed_record(&wire.agent_id) {
             Ok(stored) => {
                 let existing = decode_record(&stored.record)?;
                 if existing.signing_key != wire.signing_key {
                     return Err(ControlError::InvalidRecord);
                 }
-                stored.expires_at > timestamp
+                Some(stored)
             }
-            Err(aether_store::StoreError::NotFound) => false,
+            Err(aether_store::StoreError::NotFound) => None,
             Err(error) => return Err(ControlError::Store(error)),
         };
+        let is_renewal =
+            previous.as_ref().is_some_and(|record| record.expires_at > timestamp);
         // The request is the signed record alone, and a record is public.
         // The store refuses one from before a revocation, which anyone
         // could send again.
@@ -97,9 +120,11 @@ impl ControlService {
                 } else {
                     aether_store::DirectoryEventType::Published
                 },
+                previous.as_ref(),
             )
             .map_err(|error| match error {
                 aether_store::StoreError::InvalidState => ControlError::Revoked,
+                aether_store::StoreError::DuplicateConflict => ControlError::Changed,
                 error => ControlError::Store(error),
             })?;
         // Held from the read to the write, so two publishes cannot interleave.
@@ -128,7 +153,11 @@ impl ControlService {
         let mut matches = Vec::new();
         for stored in records {
             let wire = decode_record(&stored.record)?;
-            validate_record(&wire.to_record()?)?;
+            match validate_record(&wire.to_record()?) {
+                Ok(()) => {}
+                Err(DiscoveryError::Expired) => continue,
+                Err(error) => return Err(error.into()),
+            }
             if wire.capabilities.iter().any(|item| item == capability) {
                 matches.push(wire);
             }
@@ -139,20 +168,24 @@ impl ControlService {
     pub fn revoke(
         &self,
         agent_id: &str,
-        wire: &WireRecord,
+        revocation: &WireRevocation,
     ) -> Result<(), ControlError> {
-        if wire.agent_id != agent_id {
+        if revocation.agent_id != agent_id {
             return Err(ControlError::InvalidRecord);
         }
-        validate_record(&wire.to_record()?)?;
         let mut store = self.store()?;
         let existing = store.signed_record(agent_id).map_err(map_store_error)?;
-        if decode_record(&existing.record)?.signing_key != wire.signing_key {
-            return Err(ControlError::InvalidRecord);
-        }
-        store
-            .revoke_signed_record(agent_id, &wire.signing_key)
-            .map_err(map_store_error)?;
+        let record = decode_record(&existing.record)?;
+        revocation.verify(&record)?;
+        store.revoke_signed_record(&existing, &record.signing_key).map_err(
+            |error| {
+                if error == aether_store::StoreError::InvalidState {
+                    ControlError::Changed
+                } else {
+                    map_store_error(error)
+                }
+            },
+        )?;
         // Held from the key check to the revocation.
         drop(store);
         Ok(())
@@ -297,7 +330,8 @@ impl IntoResponse for ControlError {
             Self::Forged => StatusCode::UNAUTHORIZED,
             Self::Expired => StatusCode::GONE,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::Revoked => StatusCode::CONFLICT,
+            Self::Revoked | Self::Changed => StatusCode::CONFLICT,
+            Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Self::Store(_) | Self::Server(_) | Self::Io(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -371,16 +405,20 @@ async fn publish(
     State(service): State<ControlService>,
     Json(record): Json<WireRecord>,
 ) -> Result<(StatusCode, Json<WireRecord>), ControlError> {
-    let is_renewal = service.publish(&record)?;
-    let status = if is_renewal { StatusCode::OK } else { StatusCode::CREATED };
-    Ok((status, Json(record)))
+    service
+        .request(move |service| {
+            let is_renewal = service.publish(&record)?;
+            let status = if is_renewal { StatusCode::OK } else { StatusCode::CREATED };
+            Ok((status, Json(record)))
+        })
+        .await
 }
 
 async fn resolve(
     State(service): State<ControlService>,
     AxumPath(agent_id): AxumPath<String>,
 ) -> Result<Json<WireRecord>, ControlError> {
-    Ok(Json(service.resolve(&agent_id)?))
+    service.request(move |service| service.resolve(&agent_id).map(Json)).await
 }
 
 async fn search(
@@ -388,37 +426,49 @@ async fn search(
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Vec<WireRecord>>, ControlError> {
     let capability = query.capability.ok_or(ControlError::InvalidRecord)?;
-    Ok(Json(service.search(&capability)?))
+    service.request(move |service| service.search(&capability).map(Json)).await
 }
 
 async fn revoke(
     State(service): State<ControlService>,
     AxumPath(agent_id): AxumPath<String>,
-    Json(record): Json<WireRecord>,
+    Json(revocation): Json<WireRevocation>,
 ) -> Result<StatusCode, ControlError> {
-    service.revoke(&agent_id, &record)?;
-    Ok(StatusCode::NO_CONTENT)
+    service
+        .request(move |service| {
+            service.revoke(&agent_id, &revocation)?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 
 async fn events(
     State(service): State<ControlService>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Json<Vec<WireDirectoryEvent>>, ControlError> {
-    Ok(Json(service.changes_after(query.after.unwrap_or_default())?))
+    service
+        .request(move |service| {
+            service.changes_after(query.after.unwrap_or_default()).map(Json)
+        })
+        .await
 }
 
 async fn redeem_managed(
     State(service): State<ControlService>,
     Json(request): Json<WireManagedRedeem>,
 ) -> Result<(StatusCode, Json<aether_store::ManagedMember>), ControlError> {
-    Ok((StatusCode::CREATED, Json(service.redeem_managed_invitation(request)?)))
+    service
+        .request(move |service| {
+            Ok((StatusCode::CREATED, Json(service.redeem_managed_invitation(request)?)))
+        })
+        .await
 }
 
 async fn managed_members(
     State(service): State<ControlService>,
     AxumPath(scope_id): AxumPath<String>,
 ) -> Result<Json<Vec<aether_store::ManagedMember>>, ControlError> {
-    Ok(Json(service.managed_members(&scope_id)?))
+    service.request(move |service| service.managed_members(&scope_id).map(Json)).await
 }
 
 async fn managed_events(
@@ -426,7 +476,13 @@ async fn managed_events(
     AxumPath(scope_id): AxumPath<String>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Json<Vec<WireManagedEvent>>, ControlError> {
-    Ok(Json(service.managed_changes_after(&scope_id, query.after.unwrap_or_default())?))
+    service
+        .request(move |service| {
+            service
+                .managed_changes_after(&scope_id, query.after.unwrap_or_default())
+                .map(Json)
+        })
+        .await
 }
 
 fn decode_record(bytes: &[u8]) -> Result<WireRecord, ControlError> {
@@ -518,7 +574,10 @@ mod tests {
             service.search("test").expect("record must search"),
             vec![record.clone()]
         );
-        service.revoke("test-agent", &record).expect("record must revoke");
+        let revocation =
+            super::WireRevocation::sign(&record, &SigningKey::from_bytes(&[7; 32]))
+                .expect("owner can sign a revocation");
+        service.revoke("test-agent", &revocation).expect("record must revoke");
         assert!(matches!(service.resolve("test-agent"), Err(ControlError::NotFound)));
         let changes = service.changes_after(0).expect("changes must load");
         assert_eq!(changes.len(), 3);
@@ -547,7 +606,10 @@ mod tests {
         let record = record_for(&key);
 
         service.publish(&record).expect("record must publish");
-        service.revoke("test-agent", &record).expect("record must revoke");
+        let revocation =
+            super::WireRevocation::sign(&record, &SigningKey::from_bytes(&[7; 32]))
+                .expect("owner can sign a revocation");
+        service.revoke("test-agent", &revocation).expect("record must revoke");
         // The record is public, so this sender need not be its owner.
         assert!(matches!(service.publish(&record), Err(ControlError::Revoked)));
         assert!(matches!(service.resolve("test-agent"), Err(ControlError::NotFound)));
@@ -596,8 +658,15 @@ mod tests {
         ));
         assert_eq!(service.resolve("test-agent").expect("record must resolve"), record);
         assert!(matches!(
-            service.revoke("test-agent", &replacement),
-            Err(ControlError::InvalidRecord)
+            service.revoke(
+                "test-agent",
+                &super::WireRevocation::sign(
+                    &replacement,
+                    &SigningKey::from_bytes(&[8; 32])
+                )
+                .expect("signer can revoke their own record")
+            ),
+            Err(ControlError::Forged)
         ));
         assert!(service.resolve("test-agent").is_ok());
     }

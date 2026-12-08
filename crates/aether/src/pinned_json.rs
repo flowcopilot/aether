@@ -44,7 +44,7 @@ impl PinnedJsonClient {
         let certificate = Certificate::from_der(certificate_der)
             .map_err(|_| HttpError::Certificate)?;
         let client = Client::builder()
-            .add_root_certificate(certificate)
+            .tls_certs_only([certificate])
             .redirect(Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
@@ -100,7 +100,24 @@ pub async fn json<T: DeserializeOwned>(
     request: RequestBuilder,
     accepted: &[StatusCode],
 ) -> Result<T, HttpError> {
-    send(request, accepted).await?.json().await.map_err(|_| HttpError::Body)
+    let body = bounded_body(send(request, accepted).await?).await?;
+    serde_json::from_slice(&body).map_err(|_| HttpError::Body)
+}
+
+/// Read to EOF without accepting an unbounded allocation or trusting Content-Length.
+pub async fn bounded_body(mut response: Response) -> Result<Vec<u8>, HttpError> {
+    const MAX_BODY: usize = 8 * 1024 * 1024;
+    if response.content_length().is_some_and(|length| length > 8 * 1024 * 1024) {
+        return Err(HttpError::Body);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| HttpError::Body)? {
+        if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
+            return Err(HttpError::Body);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 pub fn monotonic_cursors(after: i64, cursors: impl IntoIterator<Item = i64>) -> bool {

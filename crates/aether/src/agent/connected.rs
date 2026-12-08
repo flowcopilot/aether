@@ -6,16 +6,16 @@
 
 use std::{
     collections::BTreeMap,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
     os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -24,7 +24,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{EarlyCancels, write_json_line};
+use super::{EarlyCancels, json_line, write_json_line, write_json_line_to};
 use crate::execution::{
     Agent, ExecutionError, ExecutionEvent, TurnContext, agent_instructions,
 };
@@ -33,14 +33,42 @@ const PROTOCOL: u64 = 1;
 
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(25);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CONNECTIONS: usize = 8;
 
 #[derive(Clone)]
 pub struct ConnectedAgent {
     shared: Arc<Shared>,
+    _listener: Arc<ListenerLease>,
+}
+
+struct ListenerLease {
+    shared: Arc<Shared>,
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl Drop for ListenerLease {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        if let Ok(connection) = self.shared.connection.lock()
+            && let Some(connection) = connection.as_ref()
+        {
+            let _ = connection.stream.shutdown(Shutdown::Both);
+        }
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
+            metadata.dev() == self.device && metadata.ino() == self.inode
+        }) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 struct Shared {
+    stopped: AtomicBool,
     connection: Mutex<Option<Connection>>,
     generation: AtomicU64,
     cancels: Mutex<EarlyCancels>,
@@ -52,10 +80,8 @@ type Pending = Arc<Mutex<Turns>>;
 
 /// The turns that are open on one connection.
 ///
-/// A turn holds this lock from the insert of its task until the `task`
-/// message is written. A cancel therefore finds a task here only after the
-/// agent got it, and `serve` closes the turns of a connection only between
-/// two such writes.
+/// The writer serializes task and cancel messages. The reader can reach
+/// this map even while the writer is waiting on the socket.
 #[derive(Default)]
 struct Turns {
     open: BTreeMap<String, mpsc::Sender<Reply>>,
@@ -130,6 +156,11 @@ impl ConnectedAgent {
     pub fn listen(path: &Path) -> io::Result<Self> {
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_socket() => {
+                match UnixStream::connect(path) {
+                    Ok(_) => return Err(io::Error::from(io::ErrorKind::AddrInUse)),
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+                    Err(error) => return Err(error),
+                }
                 std::fs::remove_file(path)?;
             }
             Ok(_) => {
@@ -141,25 +172,57 @@ impl ConnectedAgent {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let listener = UnixListener::bind(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing socket directory"))?;
+        let stage =
+            tempfile::Builder::new().prefix(".a").rand_bytes(4).tempdir_in(parent)?;
+        let staged = stage.path().join("s");
+        let listener = UnixListener::bind(&staged)?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        let socket = std::fs::symlink_metadata(&staged)?;
+        std::fs::hard_link(&staged, path)?;
+        let shared = Arc::new(Shared {
+            stopped: AtomicBool::new(false),
+            connection: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            cancels: Mutex::new(EarlyCancels::default()),
+        });
         let agent = Self {
-            shared: Arc::new(Shared {
-                connection: Mutex::new(None),
-                generation: AtomicU64::new(0),
-                cancels: Mutex::new(EarlyCancels::default()),
+            shared: Arc::clone(&shared),
+            _listener: Arc::new(ListenerLease {
+                shared: Arc::clone(&shared),
+                path: path.to_path_buf(),
+                device: socket.dev(),
+                inode: socket.ino(),
             }),
         };
-        let shared = Arc::clone(&agent.shared);
         thread::spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(stream) => {
+            let connections = Arc::new(AtomicUsize::new(0));
+            while !shared.stopped.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if connections.load(Ordering::Acquire) >= MAX_CONNECTIONS
+                            || stream.set_nonblocking(false).is_err()
+                            || !same_user(&stream)
+                        {
+                            continue;
+                        }
+                        connections.fetch_add(1, Ordering::AcqRel);
                         let shared = Arc::clone(&shared);
-                        thread::spawn(move || shared.serve(stream));
+                        let active = Arc::clone(&connections);
+                        if thread::Builder::new()
+                            .spawn(move || {
+                                shared.serve(stream);
+                                active.fetch_sub(1, Ordering::AcqRel);
+                            })
+                            .is_err()
+                        {
+                            connections.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
                     Err(error) => {
-                        eprintln!("aether: agent socket accept failed: {error}");
                         if error.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
@@ -167,6 +230,7 @@ impl ConnectedAgent {
                             thread::sleep(ACCEPT_BACKOFF);
                             continue;
                         }
+                        eprintln!("aether: agent socket accept failed: {error}");
                         break;
                     }
                 }
@@ -198,13 +262,49 @@ impl ConnectedAgent {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn same_user(stream: &UnixStream) -> bool {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+    getsockopt(stream, PeerCredentials)
+        .is_ok_and(|credentials| credentials.uid() == nix::unistd::geteuid().as_raw())
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn same_user(stream: &UnixStream) -> bool {
+    nix::unistd::getpeereid(stream).is_ok_and(|(uid, _)| uid == nix::unistd::geteuid())
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+const fn same_user(_stream: &UnixStream) -> bool {
+    // The owner-only socket mode still applies.
+    true
+}
+
 impl Shared {
     fn serve(&self, stream: UnixStream) {
         let (Ok(writer), Ok(control)) = (stream.try_clone(), stream.try_clone()) else {
             return;
         };
+        if stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).is_err()
+            || writer.set_write_timeout(Some(WRITE_TIMEOUT)).is_err()
+        {
+            return;
+        }
         let mut reader = BufReader::new(stream);
-        let max_tasks = match read_message(&mut reader) {
+        let max_tasks = match read_ready(&mut reader) {
             Some(AgentMessage::Ready { protocol: PROTOCOL, max_tasks }) => max_tasks
                 .as_ref()
                 .and_then(serde_json::Value::as_u64)
@@ -212,10 +312,16 @@ impl Shared {
                 .map_or(DEFAULT_MAX_TASKS, |tasks| tasks.max(1)),
             _ => return,
         };
+        if reader.get_ref().set_read_timeout(None).is_err() {
+            return;
+        }
         let generation =
             self.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let pending = Arc::new(Mutex::new(Turns::default()));
         let Ok(mut connection) = self.connection.lock() else { return };
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
         // The replaced connection is closed for turns before the new one
         // takes its place. A turn that took it writes no task to it after
         // this, and no answer of its agent is read into a turn.
@@ -234,13 +340,26 @@ impl Shared {
         });
         drop(connection);
         if let Some(replaced) = replaced {
+            // The old agent may not read. Send courtesy cancels without
+            // delaying the new agent and close even if a write cannot proceed.
+            let mut writer = replaced
+                .writer
+                .try_lock()
+                .ok()
+                .filter(|writer| writer.set_nonblocking(true).is_ok());
             for (task_id, sender) in cancelled {
-                let _ = write_json_line(
-                    &replaced.writer,
-                    &NodeMessage::Cancel { id: task_id.as_str() },
-                );
+                if let Some(stream) = writer.as_mut()
+                    && write_json_line_to(
+                        &mut **stream,
+                        &NodeMessage::Cancel { id: &task_id },
+                    )
+                    .is_err()
+                {
+                    writer = None;
+                }
                 let _ = sender.send(Reply::Cancelled);
             }
+            drop(writer);
             let _ = replaced.stream.shutdown(Shutdown::Both);
         }
         while let Some(message) = read_message(&mut reader) {
@@ -274,14 +393,85 @@ impl Shared {
     }
 }
 
-fn read_message(reader: &mut impl BufRead) -> Option<AgentMessage> {
-    loop {
+fn write_task_line(
+    stream: &mut UnixStream,
+    message: &NodeMessage<'_>,
+) -> Result<(), ExecutionError> {
+    let line = json_line(message)?;
+    let len = u64::try_from(line.len()).map_err(|_| ExecutionError::Limits)?;
+    if len > MAX_LINE {
+        return Err(ExecutionError::Limits);
+    }
+    let started = Instant::now();
+    let mut remaining = line.as_slice();
+    while !remaining.is_empty() {
+        let timeout = WRITE_TIMEOUT
+            .checked_sub(started.elapsed())
+            .filter(|timeout| !timeout.is_zero())
+            .ok_or(ExecutionError::Timeout)?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|_| ExecutionError::Unavailable)?;
+        match stream.write(remaining) {
+            Ok(0) => return Err(ExecutionError::Unavailable),
+            Ok(count) => {
+                remaining = remaining.get(count..).ok_or(ExecutionError::Protocol)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(ExecutionError::Timeout);
+            }
+            Err(_) => return Err(ExecutionError::Unavailable),
+        }
+    }
+    stream
+        .set_write_timeout(Some(WRITE_TIMEOUT))
+        .map_err(|_| ExecutionError::Unavailable)
+}
+
+fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    let read = reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut line).ok()?;
+    (read != 0 && line.last() == Some(&b'\n')).then_some(line)
+}
+
+fn read_ready(reader: &mut BufReader<UnixStream>) -> Option<AgentMessage> {
+    let started = Instant::now();
+    for _ in 0..16 {
         let mut line = Vec::new();
-        let read = reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut line).ok()?;
-        if read == 0 || line.last() != Some(&b'\n') {
-            return None;
+        loop {
+            let remaining = HANDSHAKE_TIMEOUT.checked_sub(started.elapsed())?;
+            reader.get_ref().set_read_timeout(Some(remaining)).ok()?;
+            let buffer = reader.fill_buf().ok()?;
+            if buffer.is_empty() {
+                return None;
+            }
+            let newline = buffer.iter().position(|byte| *byte == b'\n');
+            let length = newline.map_or(buffer.len(), |index| index.saturating_add(1));
+            if u64::try_from(line.len().saturating_add(length)).ok()? > MAX_LINE {
+                return None;
+            }
+            line.extend_from_slice(buffer.get(..length)?);
+            reader.consume(length);
+            if newline.is_some() {
+                break;
+            }
         }
         if let Ok(message) = serde_json::from_slice(&line) {
+            return Some(message);
+        }
+    }
+    None
+}
+
+fn read_message(reader: &mut impl BufRead) -> Option<AgentMessage> {
+    loop {
+        if let Ok(message) = serde_json::from_slice(&read_line(reader)?) {
             return Some(message);
         }
     }
@@ -304,6 +494,10 @@ impl ConnectedAgent {
             let (writer, pending) = self.connection()?;
             let (sender, receiver) = mpsc::channel();
             let sent = {
+                // Reserve the writer before exposing the turn, so a cancel
+                // cannot overtake the task. The read path needs neither lock.
+                let mut stream =
+                    writer.lock().map_err(|_| ExecutionError::Unavailable)?;
                 let mut turns =
                     pending.lock().map_err(|_| ExecutionError::Unavailable)?;
                 if turns.closed {
@@ -313,18 +507,19 @@ impl ConnectedAgent {
                     return Err(ExecutionError::Protocol);
                 }
                 turns.open.insert(ctx.task_id.clone(), sender);
+                drop(turns);
                 drop(cancels);
-                // Written before `turns` is unlocked: a cancel waits for
-                // this lock, so the agent gets the task first.
-                let sent = write_json_line(
-                    &writer,
+                let sent = write_task_line(
+                    &mut stream,
                     &NodeMessage::Task {
                         id: &ctx.task_id,
                         instructions: agent_instructions(&ctx.skill),
                         text: &ctx.text,
                     },
                 );
-                drop(turns);
+                if sent.is_err() && sent != Err(ExecutionError::Limits) {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
                 sent
             };
             (writer, pending, receiver, sent)

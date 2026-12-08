@@ -420,9 +420,11 @@ impl HubClient {
         }
         let response = request.send().await.map_err(|_| HubError::Unreachable)?;
         let status = response.status();
-        let bytes = response.bytes().await.map_err(|_| HubError::Unreachable)?;
+        let bytes = crate::pinned_json::bounded_body(response)
+            .await
+            .map_err(|_| HubError::Unreachable)?;
         if status.is_success() {
-            return Ok(bytes.to_vec());
+            return Ok(bytes);
         }
         Err(status_error(status, &bytes))
     }

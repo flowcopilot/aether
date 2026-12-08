@@ -103,7 +103,9 @@ impl NodeStore {
         member: &ManagedMember,
     ) -> Result<(), StoreError> {
         member.check_new(0)?;
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         advance_cursor(&transaction, &cursor_key(control, &member.scope_id), cursor)?;
         ensure_scope(&transaction, &member.scope_id, ScopeKind::Managed)?;
         transaction.execute_cached(
@@ -132,7 +134,9 @@ impl NodeStore {
         if scope_id.is_empty() || agent_id.is_empty() {
             return Err(StoreError::InvalidState);
         }
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         advance_cursor(&transaction, &cursor_key(control, scope_id), cursor)?;
         if transaction.execute_cached(
             "UPDATE managed_members SET revoked_at=COALESCE(revoked_at,?1) WHERE scope_id=?2 AND agent_id=?3",
