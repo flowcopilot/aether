@@ -36,9 +36,10 @@ defmodule AetherHub.Signed do
   Whether `signature` (unpadded base64url) signs `message` with the key of
   `endpoint` (lowercase hex). A value that does not decode is not valid.
   """
-  def valid?(endpoint, message, signature) when is_binary(endpoint) and is_binary(signature) do
+  def valid?(endpoint, message, signature)
+      when is_binary(endpoint) and is_binary(signature) and byte_size(signature) == 86 do
     with {:ok, <<_::binary-size(32)>> = key} <- Base.decode16(endpoint, case: :lower),
-         {:ok, <<_::binary-size(64)>> = raw} <- Base.url_decode64(signature, padding: false) do
+         {:ok, <<_::binary-size(64)>> = raw} <- decode64(signature) do
       :crypto.verify(:eddsa, :none, message, raw, [key, :ed25519])
     else
       _ -> false
@@ -46,6 +47,16 @@ defmodule AetherHub.Signed do
   end
 
   def valid?(_endpoint, _message, _signature), do: false
+
+  @doc "Decodes canonical base64url without padding."
+  def decode64(text) when is_binary(text) do
+    with {:ok, bytes} <- Base.url_decode64(text, padding: false),
+         ^text <- Base.url_encode64(bytes, padding: false) do
+      {:ok, bytes}
+    else
+      _ -> :error
+    end
+  end
 
   defp lines(lines), do: Enum.join(lines, "\n")
 

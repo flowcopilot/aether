@@ -12,5 +12,6 @@ defmodule AetherHub.ReleasedName do
     field :endpoint, :string
     field :kind, :string
     field :released_at, :integer
+    field :latest, :boolean
   end
 end

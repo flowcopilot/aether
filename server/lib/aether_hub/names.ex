@@ -101,17 +101,35 @@ defmodule AetherHub.Names do
     |> Repo.all()
   end
 
-  @doc "Whether `endpoint` released a tag with another `kind`."
-  def released_with_other_kind?(endpoint, kind) do
-    Repo.exists?(from r in ReleasedName, where: r.endpoint == ^endpoint and r.kind != ^kind)
+  @doc "The last name that `endpoint` released, or `nil` for a new endpoint."
+  def last_released(endpoint) do
+    Repo.one(
+      from r in ReleasedName,
+        where: r.endpoint == ^endpoint,
+        order_by: [desc: r.latest, desc: r.released_at, desc: fragment("rowid")],
+        limit: 1
+    )
   end
 
   @doc "Keeps `name#number` for `endpoint`, with its `kind`."
   def release(name, number, endpoint, kind) do
+    Repo.update_all(from(r in ReleasedName, where: r.endpoint == ^endpoint and r.latest),
+      set: [latest: false]
+    )
+
     Repo.insert_all(
       ReleasedName,
-      [%{name: name, number: number, endpoint: endpoint, kind: kind, released_at: Clock.now()}],
-      on_conflict: :nothing,
+      [
+        %{
+          name: name,
+          number: number,
+          endpoint: endpoint,
+          kind: kind,
+          released_at: Clock.now(),
+          latest: true
+        }
+      ],
+      on_conflict: {:replace, [:released_at, :latest]},
       conflict_target: [:name, :number]
     )
 

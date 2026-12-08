@@ -9,7 +9,8 @@ defmodule AetherHub.ReadPoolAndSweepTest do
 
   import Ecto.Query
 
-  alias AetherHub.{Account, Clock, Invite, Invites, Protocol, ReadRepo, Repo, Versions}
+  alias AetherHub.{Account, Accounts, Clock, Invite, Invites, Notify, Protocol}
+  alias AetherHub.{ReadRepo, Repo, Versions}
 
   @ttl Protocol.limit(:invite_seconds)
   # SQLite's limit on the variables of one statement.
@@ -113,6 +114,21 @@ defmodule AetherHub.ReadPoolAndSweepTest do
       account = Repo.get!(Account, a)
 
       assert {:ok, %{"version" => 0, "invites" => [_, _]}} = Invites.list(account, %{})
+    end
+
+    test "account deletion wakes its own waiters and ends the invite snapshot" do
+      [endpoint] = accounts(1)
+      account = Repo.get!(Account, endpoint)
+
+      Notify.subscribe(endpoint)
+
+      try do
+        assert Accounts.delete(account) == :ok
+        assert Notify.await(100) == :changed
+        assert Invites.list(account, %{}) == {:error, :no_account}
+      after
+        Notify.unsubscribe(endpoint)
+      end
     end
   end
 

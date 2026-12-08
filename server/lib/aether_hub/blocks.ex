@@ -9,7 +9,7 @@ defmodule AetherHub.Blocks do
 
   import Ecto.Query
 
-  alias AetherHub.{Account, Block, Clock, Repo}
+  alias AetherHub.{Account, Block, Clock, ReadRepo, Repo}
 
   @max AetherHub.Protocol.limit(:max_blocks)
 
@@ -32,11 +32,11 @@ defmodule AetherHub.Blocks do
   def visible_to(endpoint),
     do: dynamic([r], is_nil(r.hidden_from) or r.hidden_from != ^endpoint)
 
-  @doc "Blocks `blocked` for `owner`. `{:error, :limit}` at #{@max} blocks."
+  @doc "Adds a block, reports an existing block, or returns `{:error, :limit}` at #{@max}."
   def put(owner, blocked) do
     cond do
       blocked?(owner, blocked) ->
-        :ok
+        {:ok, :existing}
 
       Repo.aggregate(from(b in Block, where: b.owner_endpoint == ^owner), :count) >= @max ->
         {:error, :limit}
@@ -46,7 +46,7 @@ defmodule AetherHub.Blocks do
           %{owner_endpoint: owner, blocked_endpoint: blocked, created_at: Clock.now()}
         ])
 
-        :ok
+        {:ok, :added}
     end
   end
 
@@ -69,7 +69,7 @@ defmodule AetherHub.Blocks do
       order_by: [asc: b.created_at, asc: b.blocked_endpoint],
       select: {b.blocked_endpoint, a}
     )
-    |> Repo.all()
+    |> ReadRepo.all()
     |> Enum.map(fn {endpoint, account} ->
       %{"endpoint" => endpoint, "handle" => account && Account.full_name(account)}
     end)

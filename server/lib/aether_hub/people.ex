@@ -10,7 +10,7 @@ defmodule AetherHub.People do
 
   import Ecto.Query
 
-  alias AetherHub.{Account, Contacts, Names, Params, Presence, Protocol, Repo}
+  alias AetherHub.{Account, Contacts, Names, Params, Presence, Protocol, ReadRepo}
 
   # Every character of the name alphabet sorts before "{", so the names that
   # start with `q` are the range from `q` up to `q <> "{"`.
@@ -22,7 +22,7 @@ defmodule AetherHub.People do
   :not_found}` for an unknown name or a service agent.
   """
   def lookup(%Account{endpoint: asker}, name, number) do
-    case Repo.one(
+    case ReadRepo.one(
            from a in Account,
              as: :account,
              where: ^Names.named(name, number),
@@ -57,7 +57,7 @@ defmodule AetherHub.People do
         order_by: [asc: a.name, asc: a.number],
         limit: ^limit
       )
-      |> Repo.all()
+      |> ReadRepo.all()
 
     contacts = Contacts.known(asker, Enum.map(accounts, & &1.endpoint))
     {:ok, %{"people" => Enum.map(accounts, &row(&1, contacts))}}

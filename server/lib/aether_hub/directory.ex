@@ -15,7 +15,7 @@ defmodule AetherHub.Directory do
   import Ecto.Query
 
   alias AetherHub.{Account, Clock, DirectoryCache, Listing, Listings, Names, OwnerLinks}
-  alias AetherHub.{Presence, Repo}
+  alias AetherHub.{Presence, ReadRepo}
 
   @max_agents AetherHub.Protocol.limit(:max_directory_agents)
   @personal AetherHub.Protocol.kind(:personal)
@@ -44,6 +44,11 @@ defmodule AetherHub.Directory do
   place, but `listed` and `online` still count it.
   """
   def snapshot do
+    {:ok, view} = ReadRepo.snapshot(&read_view/0)
+    view
+  end
+
+  defp read_view do
     rows =
       from(l in Listing,
         join: a in Account,
@@ -52,7 +57,7 @@ defmodule AetherHub.Directory do
         order_by: [desc: l.updated_at, asc: l.id],
         select: {l.id, l.endpoint, a.name, a.number}
       )
-      |> Repo.all()
+      |> ReadRepo.all()
       |> Enum.map(fn {id, endpoint, name, number} ->
         {id, endpoint, Names.format(name, number), Presence.online?(endpoint)}
       end)
@@ -71,7 +76,7 @@ defmodule AetherHub.Directory do
         Enum.map(agents, fn {endpoint, agent} -> Map.put(agent, "owner", owners[endpoint]) end),
       "listed" => length(rows),
       "online" => length(online),
-      "people" => Repo.aggregate(from(a in Account, where: a.kind == ^@personal), :count)
+      "people" => ReadRepo.aggregate(from(a in Account, where: a.kind == ^@personal), :count)
     }
   end
 
@@ -83,7 +88,9 @@ defmodule AetherHub.Directory do
     |> Stream.chunk_every(@max_agents)
     |> Stream.flat_map(fn page ->
       ids = Enum.map(page, fn {id, _endpoint, _handle, _online} -> id end)
-      texts = Map.new(Repo.all(from l in Listing, where: l.id in ^ids, select: {l.id, l.listing}))
+
+      texts =
+        Map.new(ReadRepo.all(from l in Listing, where: l.id in ^ids, select: {l.id, l.listing}))
 
       Enum.flat_map(page, fn {id, endpoint, handle, online} ->
         with text when is_binary(text) <- texts[id],

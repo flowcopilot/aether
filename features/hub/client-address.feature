@@ -25,13 +25,17 @@ Feature: Client address behind a proxy
     When "fd00::1" sends a request forwarded for "2001:db8::5"
     Then the client address is "2001:db8::5"
 
-  Scenario Outline: A bad entry in the header is skipped
+  Scenario: An IPv4-mapped proxy address matches the IPv4 trust setting
+    When "::ffff:10.0.1.5" sends a request forwarded for "::ffff:203.0.113.9"
+    Then the client address is "203.0.113.9"
+
+  Scenario Outline: A bad entry in the trusted chain makes the peer the client
     When "10.0.1.5" sends a request forwarded for "<forwarded>"
     Then the client address is "<client>"
 
     Examples:
       | forwarded         | client      |
-      | 203.0.113.9, junk | 203.0.113.9 |
+      | 203.0.113.9, junk | 10.0.1.5    |
       | junk, 10.0.1.8    | 10.0.1.5    |
 
   Scenario: Without the header, the proxy is the client

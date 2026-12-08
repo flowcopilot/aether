@@ -5,6 +5,7 @@ defmodule AetherHub.DirectoryCacheTest do
   starts its own cache with a build that it counts and a clock that it sets.
   """
   use ExUnit.Case, async: true
+  @moduletag capture_log: true
 
   alias AetherHub.DirectoryCache
 
@@ -109,7 +110,7 @@ defmodule AetherHub.DirectoryCacheTest do
         end
       )
 
-    assert_raise RuntimeError, "database is busy", fn -> DirectoryCache.get(cache.name) end
+    assert_raise DirectoryCache.Unavailable, fn -> DirectoryCache.get(cache.name) end
 
     # The failure paused the next build for a short time.
     Agent.update(mode, fn _ -> :ok end)
@@ -194,11 +195,11 @@ defmodule AetherHub.DirectoryCacheTest do
     assert DirectoryCache.get(cache.name) == %{"build" => 4}
   end
 
-  test "without an old value the first read gets the error and the next ones fail at once" do
+  test "without an old value the first read and the next ones report unavailable" do
     cache = flaky_cache()
     cache.mode.(:fail)
 
-    assert_raise RuntimeError, "database is busy", fn -> DirectoryCache.get(cache.name) end
+    assert_raise DirectoryCache.Unavailable, fn -> DirectoryCache.get(cache.name) end
     assert cache.attempts.() == 1
 
     for _ <- 1..5 do
@@ -225,16 +226,13 @@ defmodule AetherHub.DirectoryCacheTest do
     assert cache.attempts.() == 2
   end
 
-  test "without an old value, readers behind a failing build get one error and the rest fail at once" do
+  test "without an old value, readers behind a failing build all report unavailable" do
     cache = flaky_cache(100)
     cache.mode.(:fail)
 
     results = readers(cache, 50)
 
-    assert [%RuntimeError{message: "database is busy"}] =
-             for({:error, %RuntimeError{} = error} <- results, do: error)
-
-    assert length(for({:error, %DirectoryCache.Unavailable{}} <- results, do: :unavailable)) == 49
+    assert length(for({:error, %DirectoryCache.Unavailable{}} <- results, do: :unavailable)) == 50
     assert cache.attempts.() == 1
   end
 

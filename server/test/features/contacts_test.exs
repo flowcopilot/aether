@@ -194,13 +194,13 @@ defmodule AetherHub.Features.ContactsTest do
 
   defstep ~r/^one node was last seen 7 days and 1 second ago$/, _, _ do
     now = now()
-    old = new_node()
+    old = claimed_node()
     seen_at(old, now - @keep - 1)
     {:ok, %{now: now, old: old}}
   end
 
   defstep ~r/^another node was last seen 7 days less 1 minute ago$/, _, %{now: now} do
-    recent = new_node()
+    recent = claimed_node()
     seen_at(recent, now - @keep + 60)
     {:ok, %{recent: recent}}
   end

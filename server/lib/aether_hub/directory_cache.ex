@@ -11,9 +11,8 @@ defmodule AetherHub.DirectoryCache do
   reader asks for a build, and a reader that was already waiting does not
   start one either: with an old value they all get it, and without one they
   fail at once with `AetherHub.DirectoryCache.Unavailable`, instead of
-  queueing a build each behind a database that does not answer. The first
-  reader that fails gets the error of the build itself. A build that works
-  ends the pause.
+  queueing a build each behind a database that does not answer. A build
+  that works ends the pause.
 
   `get/1` returns the value and `fetch/1` the value with its age in
   milliseconds, which the route sends as the `age` header. A value that was
@@ -34,6 +33,7 @@ defmodule AetherHub.DirectoryCache do
   second cache with its own table.
   """
   use GenServer
+  require Logger
 
   defmodule Unavailable do
     @moduledoc "The directory cannot be served now: the route answers 503."
@@ -56,12 +56,15 @@ defmodule AetherHub.DirectoryCache do
 
   @doc "The directory and its age in milliseconds."
   def fetch(server \\ __MODULE__) do
-    [{:config, build, ttl, now, _retry}] = lookup(server, :config)
+    {build, ttl, now, _retry} = config(server)
 
     ttl = ttl(ttl)
 
     if ttl <= 0 do
-      {build.(), 0}
+      case build_value(build) do
+        {:ok, value} -> {value, 0}
+        :unavailable -> raise Unavailable
+      end
     else
       case serve(server, ttl, now) do
         {:ok, served} ->
@@ -107,7 +110,7 @@ defmodule AetherHub.DirectoryCache do
   end
 
   defp paused?(server, t) do
-    [{:config, _build, _ttl, _now, retry}] = lookup(server, :config)
+    {_build, _ttl, _now, retry} = config(server)
 
     case lookup(server, :failed_at) do
       [{:failed_at, failed_at}] -> t - failed_at < retry
@@ -132,10 +135,9 @@ defmodule AetherHub.DirectoryCache do
         {value, now.() - built_at}
 
       nil ->
-        case failed do
-          {:error, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
-          :down -> raise Unavailable, message: "the directory cache did not answer"
-        end
+        if failed == :down,
+          do: raise(Unavailable, message: "the directory cache did not answer"),
+          else: raise(Unavailable, message: "the directory build failed")
     end
   end
 
@@ -145,6 +147,13 @@ defmodule AetherHub.DirectoryCache do
   rescue
     ArgumentError ->
       reraise Unavailable, [message: "the directory cache is not running"], __STACKTRACE__
+  end
+
+  defp config(server) do
+    case lookup(server, :config) do
+      [{:config, build, ttl, now, retry}] -> {build, ttl, now, retry}
+      [] -> raise Unavailable, message: "the directory cache is starting"
+    end
   end
 
   defp ttl(fun) when is_function(fun, 0), do: fun.()
@@ -181,15 +190,15 @@ defmodule AetherHub.DirectoryCache do
         {:reply, :unavailable, server}
 
       :build ->
-        try do
-          value = build.()
-          :ets.insert(server, {:value, now.(), value})
-          :ets.delete(server, :failed_at)
-          {:reply, {:ok, value, 0}, server}
-        catch
-          kind, reason ->
+        case build_value(build) do
+          {:ok, value} ->
+            :ets.insert(server, {:value, now.(), value})
+            :ets.delete(server, :failed_at)
+            {:reply, {:ok, value, 0}, server}
+
+          :unavailable ->
             :ets.insert(server, {:failed_at, now.()})
-            {:reply, {:error, kind, reason, __STACKTRACE__}, server}
+            {:reply, :failed, server}
         end
     end
   end
@@ -198,5 +207,16 @@ defmodule AetherHub.DirectoryCache do
     :ets.delete(server, :value)
     :ets.delete(server, :failed_at)
     {:reply, :ok, server}
+  end
+
+  defp build_value(build) do
+    {:ok, build.()}
+  catch
+    kind, reason ->
+      Logger.error(
+        "the directory build failed: " <> Exception.format(kind, reason, __STACKTRACE__)
+      )
+
+      :unavailable
   end
 end

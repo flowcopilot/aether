@@ -33,6 +33,9 @@ defmodule AetherHub.Protocol do
     tag: "^[a-z0-9-]{1,24}$",
     people_query: "^[a-z0-9._-]{2,32}$"
   }
+  @regexes Map.new(@patterns, fn {name, pattern} ->
+             {name, Regex.compile!(pattern, [:dollar_endonly])}
+           end)
   @limits %{
     max_skew_seconds: 300,
     max_body_bytes: 16 * 1024,
@@ -116,7 +119,7 @@ defmodule AetherHub.Protocol do
   The contract pattern `name` as a regex. A contract pattern matches the
   whole value, so `$` matches only at the end, not before a final newline.
   """
-  def regex(name), do: Regex.compile!(Map.fetch!(@patterns, name), [:dollar_endonly])
+  def regex(name), do: Map.fetch!(@regexes, name)
 
   @doc "`:ok` when `endpoint` is a 64-character lowercase hex endpoint id, else `{:error, :invalid}`."
   def validate_endpoint(endpoint) do

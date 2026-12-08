@@ -13,15 +13,26 @@ defmodule AetherHub.Sweeper do
           invites: &AetherHub.Invites.delete_expired/0,
           listings: &AetherHub.Listings.delete_expired/0,
           owner_links: &AetherHub.OwnerLinks.delete_expired/0,
+          write_rate_limits: &AetherHub.RateLimit.sweep_writes/0,
           presence: &AetherHub.Presence.sweep/0,
-          rate_limits: &AetherHub.RateLimit.sweep/0
+          rate_limits: &AetherHub.RateLimit.sweep/0,
+          accounts: &AetherHub.AccountCache.sweep/0
         ] do
-      with {:error, reason} <- sweep.() do
-        Logger.error("the sweep of #{name} failed: #{inspect(reason)}")
-      end
+      run(name, sweep)
     end
 
     :ok
+  end
+
+  defp run(name, sweep) do
+    with {:error, reason} <- sweep.() do
+      Logger.error("the sweep of #{name} failed: #{inspect(reason)}")
+    end
+  catch
+    kind, reason ->
+      Logger.error(
+        "the sweep of #{name} failed: " <> Exception.format(kind, reason, __STACKTRACE__)
+      )
   end
 
   @impl true
