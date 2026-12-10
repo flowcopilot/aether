@@ -37,10 +37,11 @@
   },
   "overrides": {
     "cross-spawn": "7.1.2",
+    "css-what@8.0.0": "8.1.0",
     "standardwebhooks": "1.1.1",
     "undici@8.11.2": "8.12.2",
     "npm": "12.2.2",
-    "minimatch@10.2.6": "11.0.8",
+    "minimatch@10.2.6": "11.0.10",
     "openclaw": {
       "tar": "8.0.2",
       "ws": "8.23.0"
