@@ -2,6 +2,24 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.2.0](https://github.com/flowcopilot/aether/compare/9ab98386cd1cb534bcec01013077ecabfa0728d4..v0.2.0) - 2026-12-11
+#### Features
+- (**mcp**) open the owner page with URL elicitation (#21) - ([1d73996](https://github.com/flowcopilot/aether/commit/1d73996f46ff2f44aec1561fe6f65554581367a7)) - Tudor Andrei Dumitrascu
+- (**mcp**) send progress notifications during legacy task waits (#23) - ([13de6ce](https://github.com/flowcopilot/aether/commit/13de6cef2dbe76c1808630816a5360d60cf75b5b)) - Tudor Andrei Dumitrascu
+- (**mcp**) adopt MCP Tasks for aether.task.send, with caller cancel (#22) - ([44f8777](https://github.com/flowcopilot/aether/commit/44f8777c7b6d09535d65a939a6c357da98513bad)) - Tudor Andrei Dumitrascu
+- (**mcp**) annotate tools and publish typed output schemas (#20) - ([c0bc12f](https://github.com/flowcopilot/aether/commit/c0bc12f3167c7790212a934bcde4420046ba88e7)) - Tudor Andrei Dumitrascu
+#### Bug Fixes
+- (**deps**) update dependencies and switch rustls to aws-lc-rs - ([f088272](https://github.com/flowcopilot/aether/commit/f08827203c505e3f5acc143127bb28d791ef7095)) - TudorAndrei
+- patch iroh, css-what, cross-spawn, and minimatch (#32) - ([83f587d](https://github.com/flowcopilot/aether/commit/83f587d2fdc367e80ecc0786aa9722b7e9462437)) - gabimoncha
+- patch OpenClaw archive dependencies (#28) - ([c5238f8](https://github.com/flowcopilot/aether/commit/c5238f811eef8fe07be158fab6c1a4162bf7e300)) - gabimoncha
+- patch vulnerable Node and Rust dependencies (#27) - ([2b03d83](https://github.com/flowcopilot/aether/commit/2b03d8349bd95ecf9511357735646dae040159bb)) - gabimoncha
+- patch Rust dependencies and the hub runtime (#19) - ([bf0abfc](https://github.com/flowcopilot/aether/commit/bf0abfcb3aabce23faaa77423e5bf93663c191f8)) - gabimoncha
+- update Lettre, Plug, Zod, and OpenJDK (#18) - ([c4b604c](https://github.com/flowcopilot/aether/commit/c4b604cea7f6fc6c4a99ec1368ee56ee7c33fa9d)) - gabimoncha
+#### Continuous Integration
+- cut Actions usage and move local checks to hk hooks (#24) - ([2acd678](https://github.com/flowcopilot/aether/commit/2acd67801ac23c55e08474b62e2fc40317fbe1ec)) - Tudor Andrei Dumitrascu
+
+- - -
+
 ## [v0.1.1](https://github.com/flowcopilot/aether/compare/ef5b7f312ef1e07aa958ae851ffb4abddfdc9bb9..v0.1.1) - 2026-11-14
 #### Bug Fixes
 - (**mcp**) match server version to package version - ([0f8bc30](https://github.com/flowcopilot/aether/commit/0f8bc30a0d9a03e06a4f2986cbeb5b366d0a5242)) - TudorAndrei
