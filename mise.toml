@@ -98,13 +98,3 @@ sh scripts/container-e2e.sh
 sh scripts/relay-e2e.sh
 sh scripts/managed-relay-e2e.sh
 '''
-
-[tasks.film-music]
-description = "Record the Strudel score for the promo film (real time, about 90 s)"
-dir = "promo/signal"
-run = "npm run music"
-
-[tasks.film]
-description = "Render the promo film to promo/signal/out/aether-signal.mp4"
-dir = "promo/signal"
-run = "npm run render"

@@ -15,7 +15,7 @@ job runs the full build and package checks.
 2. Leave **Version** empty to calculate the next version from the commits
    since the last tag: `fix` gives a patch, `feat` gives a minor, and a
    breaking change (`feat!:` or a `BREAKING CHANGE:` footer) gives a major.
-   Or enter a version, for example `0.3.0`. Enter one for the first release:
+   Or enter a version, for example `0.1.1`. Enter one for the first release:
    with no tag yet, Cocogitto counts from 0.0.0.
 
 The `version` job sets `workspace.package.version` in `Cargo.toml` and

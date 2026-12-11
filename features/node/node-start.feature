@@ -1,7 +1,8 @@
 Feature: Starting a node
   An operator starts a node with `aether node serve`. With no flags, the node
   keeps all its files under the home directory, so the first start works
-  without setup.
+  without setup. With no hub or relay configured, the node stays on the
+  local network.
 
   Background:
     Given a new home directory
@@ -23,6 +24,6 @@ Feature: Starting a node
 
   Scenario: A sent task that expired while the node was off is not delivered
     Given the outbox holds a sent task that expired
-    When the node starts without a hub
+    When the node starts with no hub configured
     And the node is woken to send its outbox
     Then the sent task is marked as not delivered

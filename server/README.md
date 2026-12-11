@@ -7,6 +7,12 @@ on the hub; people find it by search and ask it for access. The hub carries
 no task traffic, no task text, no messages and no mailbox: after the match,
 the nodes talk over Iroh.
 
+New nodes do not use a hub or relay. For invites by name, set this hub's
+URL on both node pages with **Set a hub**, or start the nodes with
+`--hub-url <url>`. Without a hub, use a connect code. For callers on other
+networks, set a separate Iroh relay URL on the host with **Set a relay**
+or `--relay-url <url>`.
+
 The wire protocol is in [PROTOCOL.md](PROTOCOL.md). The server is a small
 Elixir app: Plug and Bandit for HTTP, Ecto with SQLite for storage. It runs its
 database migrations when it starts.
@@ -76,30 +82,20 @@ it, every client has the address of the proxy. Then the `search_ip` and
 the whole hub. `NEW_ACCOUNTS_PER_IP_HOUR=0` does not make this safe: it
 turns off only the new-account limit.
 
-The public hub runs on Coolify behind Traefik (the `coolify-proxy`
-container). Traefik removes the `X-Forwarded-For` header of a client that it
-does not trust and sends its own, so the right-most address that is not a
-trusted proxy is the client. Set `TRUSTED_PROXIES` to the subnet of the
-Docker network that `coolify-proxy` shares with the hub. Read it on the
-server:
+Set `TRUSTED_PROXIES` to the IP addresses or CIDR ranges of the proxies
+that forward requests to the hub. Use the smallest ranges that cover those
+proxies. Do not include client addresses or other hosts that can bypass
+the proxies.
 
-```sh
-docker inspect coolify-proxy --format='{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{$v.IPAddress}}{{println}}{{end}}'
-docker network inspect <network> --format='{{range .IPAM.Config}}{{.Subnet}}{{end}}'
-```
-
-Do not use `10.0.0.0/8` unless no other container in that range can reach the
-hub. If a CDN proxy, for example Cloudflare, is in front of Traefik, Traefik
-sees the address of the CDN. Then Traefik needs
-`forwardedHeaders.trustedIPs` with the CDN ranges.
+Configure each proxy to append the connecting IP to `X-Forwarded-For`.
+Do not let clients supply trusted forwarding headers. If you have more
+than one proxy, include a proxy in `TRUSTED_PROXIES` only if you control it
+or trust it to set the header correctly. The hub reads that header from
+right to left and uses the first address that is not a trusted proxy.
 
 ## Before an upgrade
 
-The new hub refuses nodes of version 0.2.9 and older with `426
-upgrade_required`. Release the new node version first, and tell the users to
-update before you deploy the hub.
-
-The names migration cannot be undone. The hub runs its migrations at boot
+Back up the database before an upgrade. The hub runs its migrations at boot
 (`lib/aether_hub/application.ex`), and the database uses WAL mode
 (`config/runtime.exs`), so committed data can stay in `aether_hub.db-wal`.
 The runtime image has no `sqlite3` tool. Make a backup of the files:
@@ -116,7 +112,7 @@ To roll back:
 2. Restore the copied files. Delete a `-wal` or `-shm` file that the new hub
    made when the copy had none.
 3. Deploy the previous hub image tag. Do not start the new image on the
-   restored file: it applies the names migration again at boot.
+   restored database. It applies the migrations again at boot.
 
 ## Tests
 

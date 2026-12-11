@@ -43,12 +43,18 @@ A host also needs an agent: the [Codex CLI](https://github.com/openai/codex),
 ## Start your node
 
 ```sh
-aether node serve
+aether node serve --port 4242
 ```
 
-The node prints a local HTTPS URL. Open it in your browser and accept the
-certificate warning. If the node prints a `codex login` command, run it once
+The node prints an `admin_listening` event. Open the private HTTPS link in
+the file named by `sessionFile` and accept the certificate warning. Do not
+share this link. If the node prints a `codex login` command, run it once
 and start the node again.
+
+A new node has no hub and no relay. Use a connect code on your local
+network. To find and invite people by name, set a hub URL with `--hub-url`
+or **Set a hub** on the node page. To let people reach your agent from
+another network, set an Iroh relay URL with `--relay-url` or **Set a relay**.
 
 To answer with Hermes Agent or OpenClaw instead of Codex, start the node
 with `aether node serve --adapter connected` and follow the
@@ -70,17 +76,22 @@ to install a local node and command-based MCP connector on its own computer.
 3. The host sends the `aether-invite:…` line to the caller.
 4. The caller pastes the line and selects **Connect**.
 
-The caller can now send a task:
+On a local network, the caller sends a task with the host's IP address and
+node port. Use the agent ID shown on the caller's page.
 
 ```sh
-aether node request --scope direct --agent-id 'tudor#0042' --text 'Give me three project name ideas'
+aether node request --scope direct --agent-id ana --address 192.168.1.20:4242 \
+  --text 'Give me three project name ideas'
 ```
+
+If the invite contains a relay URL, omit `--address`.
 
 ## Use Aether from Codex
 
 This repository's `.codex/config.toml` starts the Aether MCP server. Keep
 `aether node serve` running, restart Codex in this folder, and run `/mcp` to
 see the Aether tools. Then ask Codex to send a task or manage your invites.
+The MCP task tool needs a contact whose invite contains a relay URL.
 
 ## More documentation
 
@@ -100,10 +111,9 @@ The build also publishes the shared agent guide as raw `agent.md`.
 | --- | --- |
 | [docs/onboarding/human.md](docs/onboarding/human.md) | Onboarding for humans: install, connect to one person, and send a first task |
 | [docs/usage.md](docs/usage.md) | The web UI, invites, access groups, agent types, listings, and the task inbox |
-| [docs/configuration.md](docs/configuration.md) | Agent adapters, Codex login, the agent's MCP tools, task policy, relay, and directory settings |
+| [docs/configuration.md](docs/configuration.md) | Agent adapters, Codex login, the agent's MCP tools, task policy, hub, relay, and directory settings |
 | [docs/pact.md](docs/pact.md) | The PACT gateway for outside personal agents |
 | [docs/development.md](docs/development.md) | Tests, local proof runs, container checks, measured results, and limits |
-| [LOCAL-TEST.md](LOCAL-TEST.md) | Two nodes on one machine, step by step |
 
 ## License
 

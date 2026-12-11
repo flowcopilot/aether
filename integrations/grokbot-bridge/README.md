@@ -172,5 +172,4 @@ create local listeners. The wake webhook's vendor behavior remains unverified.
 
 Sources: [Grok custom MCP](https://docs.x.ai/grok-bot/computer-and-apps),
 [routines, webhooks and limits](https://docs.x.ai/grok-bot/skills-routines-and-automations),
-[Aether socket contract](../../protocol/agent-socket/README.md),
-[integration research](../../research/instinct-grokbot-openbot-muse-integrations.md).
+[Aether socket contract](../../protocol/agent-socket/README.md).

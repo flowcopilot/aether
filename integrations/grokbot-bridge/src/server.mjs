@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import bridgePackage from '../package.json' with { type: 'json' };
 
 // The largest HTTP request body and proxy request, not the proxy reply limit.
 export const MAX_REQUEST_BYTES = 256 * 1024;
@@ -43,7 +44,7 @@ export function localExecutor(mailbox) {
 }
 
 export function createMcpServer(executor) {
-  const server = new McpServer({ name: 'aether-grokbot-executor', version: '0.1.0' });
+  const server = new McpServer({ name: 'aether-grokbot-executor', version: bridgePackage.version });
   const claim = { id: z.string().min(1).max(256), lease: z.string().uuid() };
   const register = (name, description, inputSchema, run) => server.registerTool(name, {
     description, inputSchema,

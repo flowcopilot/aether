@@ -1,0 +1,16 @@
+title = "Aether gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore gitignored build, dependency, and local developer directories"
+paths = [
+    '''^target/''',
+    '''^server/(deps|_build)/''',
+    '''(^|/)node_modules/''',
+    '''^\.impeccable/''',
+    '''^research/''',
+    '''^\.rumdl_cache/''',
+    '''^\.claude/''',
+]

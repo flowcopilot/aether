@@ -20,42 +20,35 @@ pub use self::full_name::{
 };
 pub use self::node_hub::{HubAccess, NodeHub, hub_client as configured_hub_client};
 pub use self::protocol::{
-    DEFAULT_HUB_URL, HUB_OFF, MAX_WAIT_SECONDS, PROTOCOL_HEADER,
-    PROTOCOL_VERSION_HEADER,
+    HUB_OFF, MAX_WAIT_SECONDS, PROTOCOL_HEADER, PROTOCOL_VERSION_HEADER,
 };
 pub use self::types::{
     Account, AgentKind, AgentRow, Block, Contact, HeldListing, HubError, Invite,
     Invites, Origin, OwnerLink, PersonRow, Role, Status,
 };
 
-/// The hub a node uses: `flag` (`--hub-url` or `AETHER_HUB_URL`), else the
-/// one set on the page, else [`DEFAULT_HUB_URL`]. `None` when the chosen
-/// value is [`HUB_OFF`] or empty.
+/// The hub from `flag` (`--hub-url` or `AETHER_HUB_URL`) or the saved setting.
+/// Returns `None` if neither is set or the chosen value is empty or [`HUB_OFF`].
 #[must_use]
 pub fn resolve_url(flag: Option<&str>, stored: Option<String>) -> Option<String> {
-    let url = flag
-        .map(str::to_owned)
-        .or(stored)
-        .unwrap_or_else(|| protocol::DEFAULT_HUB_URL.to_owned());
+    let url = flag.map(str::to_owned).or(stored)?;
     let url = url.trim();
     (!url.is_empty() && url != protocol::HUB_OFF)
         .then(|| url.trim_end_matches('/').to_owned())
 }
 
-/// The hub setting for a hub URL an owner typed: [`HUB_OFF`] when it is
-/// empty, no setting for the public hub, so that it follows the default,
-/// else the URL.
+/// Validates a hub URL. An empty value or [`HUB_OFF`] turns the hub off.
 ///
 /// # Errors
 ///
 /// [`HubError::InvalidUrl`] when `url` is not a hub origin.
-pub fn hub_setting(url: &str) -> Result<Option<String>, HubError> {
+pub fn hub_setting(url: &str) -> Result<String, HubError> {
     let url = url.trim().trim_end_matches('/');
-    if url.is_empty() {
-        return Ok(Some(protocol::HUB_OFF.to_owned()));
+    if url.is_empty() || url == HUB_OFF {
+        return Ok(HUB_OFF.to_owned());
     }
     parse_origin(url)?;
-    Ok((url != protocol::DEFAULT_HUB_URL).then(|| url.to_owned()))
+    Ok(url.to_owned())
 }
 
 /// Keeps `stored` as the hub of the node at `data_dir`. A name belongs to
@@ -537,9 +530,9 @@ mod tests {
     use reqwest::StatusCode;
 
     use super::{
-        DEFAULT_HUB_URL, HubError, Invites, NodeHub, Origin, PROTOCOL_HEADER,
-        PROTOCOL_VERSION_HEADER, Status, parse_origin, protocol, request_url,
-        resolve_url, status_error, test_hub::TestHub,
+        HubError, Invites, NodeHub, Origin, PROTOCOL_HEADER, PROTOCOL_VERSION_HEADER,
+        Status, parse_origin, protocol, request_url, resolve_url, status_error,
+        test_hub::TestHub,
     };
 
     #[test]
@@ -668,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn the_flag_beats_the_page_setting_and_the_default_comes_last() {
+    fn hub_is_off_by_default_and_the_flag_beats_the_saved_setting() {
         let stored = || Some("https://stored.example".to_owned());
         assert_eq!(
             resolve_url(Some("https://flag.example/"), stored()).as_deref(),
@@ -678,7 +671,7 @@ mod tests {
             resolve_url(None, stored()).as_deref(),
             Some("https://stored.example")
         );
-        assert_eq!(resolve_url(None, None).as_deref(), Some(DEFAULT_HUB_URL));
+        assert_eq!(resolve_url(None, None), None);
         assert_eq!(resolve_url(Some("off"), stored()), None);
         assert_eq!(resolve_url(None, Some("off".to_owned())), None);
         assert_eq!(resolve_url(Some(""), None), None);

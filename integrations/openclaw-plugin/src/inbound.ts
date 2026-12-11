@@ -1,6 +1,5 @@
 // Turns one Aether task into one OpenClaw channel turn. This follows the a2a
-// inbound path (extensions/a2a/src/inbound.ts in OpenClaw) and the Decisions in
-// research/openclaw-integration.md.
+// inbound path in OpenClaw (extensions/a2a/src/inbound.ts).
 //
 // The file has only type imports from OpenClaw, so the tests load it without
 // the openclaw package. The route resolver is passed in for the same reason.

@@ -98,11 +98,12 @@ struct NodeServe {
     /// The Codex binary of the Codex adapter.
     #[usage(long, env = "AETHER_CODEX_BIN", default = "codex")]
     codex_bin: PathBuf,
-    /// An iroh relay to reach the node through.
+    /// An iroh relay for connections to this node. Uses the saved relay if
+    /// set. Without a relay or with `off`, connections are local only.
     #[usage(long, env = "AETHER_RELAY_URL")]
     relay_url: Option<String>,
-    /// The Aether hub that lets people invite and connect by name. Defaults
-    /// to the one set on the page, else the public hub; `off` turns it off.
+    /// An Aether hub for name invites. Uses the saved hub if set.
+    /// If there is no hub URL or the value is `off`, name invites are off.
     #[usage(long, env = "AETHER_HUB_URL")]
     hub_url: Option<String>,
     #[usage(long)]
@@ -240,8 +241,8 @@ struct NodeAdmin {
     data_dir: Option<PathBuf>,
     #[usage(long)]
     port: u16,
-    /// The Aether hub that lets people invite and connect by name. Defaults
-    /// to the one set on the page, else the public hub; `off` turns it off.
+    /// An Aether hub for name invites. Uses the saved hub if set.
+    /// If there is no hub URL or the value is `off`, name invites are off.
     #[usage(long, env = "AETHER_HUB_URL")]
     hub_url: Option<String>,
     #[usage(long)]

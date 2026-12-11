@@ -994,7 +994,7 @@ mod tests {
         )
         .with_hub(Some(
             crate::hub_client::HubClient::for_data_dir(
-                crate::hub_client::DEFAULT_HUB_URL,
+                "https://hub.example",
                 directory.path(),
             )
             .expect("hub client must create"),
@@ -1014,7 +1014,7 @@ mod tests {
         let _ = crate::data_dir::DataDir::new(directory.path()).endpoint_key();
         crate::settings::store_setting::<crate::hub_client::settings::Hub>(
             directory.path(),
-            &Some(crate::hub_client::DEFAULT_HUB_URL.to_owned()),
+            &Some("https://hub.example".to_owned()),
         )
         .expect("store");
         std::fs::create_dir_all(directory.path()).expect("directory");

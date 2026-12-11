@@ -1,10 +1,10 @@
 # Design: Aether documentation
 
-The documentation uses the design system of the Aether node UI and hub. The
-root [`DESIGN.md`](../../DESIGN.md) governs it; this file records only how
-those rules map onto Starlight. The token values in
-`docs/src/styles/docs.css` are copied from `crates/aether/styles.css`. Change
-them there first, then here.
+The documentation shares the Aether node and hub's visual style. Use quiet
+surfaces, clear text, and teal for links and actions. Reserve status colors
+for feedback. Use the same roles in light and dark themes. The values in
+`docs/src/styles/docs.css` come from `crates/aether/styles.css`. Change a
+shared token in the node styles first, then update the docs styles.
 
 ## Tokens
 

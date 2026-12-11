@@ -593,9 +593,8 @@ code." Its discovery starts with a known Endpoint ID. It resolves addresses
 for that ID. The Aether directory must find the ID by capability.
 
 AT Protocol can be useful later for public identity, signed records, and
-federated publication. The earlier
-record-layer research already selects it for
-portable profiles, receipts, and vouches. The proof must preserve that choice:
+federated publication, including portable profiles, receipts, and vouches.
+The proof must preserve that choice:
 nodes sign their records, and the directory acts as an index rather than the
 only source of truth. A full Personal Data Server and firehose are not
 necessary for the first direct request.
@@ -608,9 +607,7 @@ different layers.
 The central Iroh relay does not provide offline delivery. Both Aether nodes
 must be online for the proof. A later durable mailbox can store the original
 A2A task with a recipient cursor, acknowledgement, retry rule, expiry, and
-duplicate-control key. The Radicle and Buzz research describes this later
-step. See [Radicle for Aether](../research/radicle-for-aether.md) and
-[Block Buzz](../research/block-buzz.md).
+duplicate-control key.
 
 ## How this proof fits the wider Aether design
 
@@ -622,11 +619,9 @@ step. See [Radicle for Aether](../research/radicle-for-aether.md) and
 | Confidential execution | Local workspace limits only | Trusted execution environment and attestations |
 | Receipt and trust | Not included | Signed receipts, vouches, and graph-based trust scores |
 
-Earlier SAM research and the later
-[Pilot research](../research/pilot-protocol-deep-dive.md) remain useful source
-material. Neither project is in the active proof. Iroh is the only transport
-implementation. Keep it behind an Aether interface so transport code does not
-enter A2A, identity, queue, or policy modules.
+Iroh is the only transport implementation in the proof. Keep it behind an
+Aether interface so transport code does not enter A2A, identity, queue, or
+policy modules.
 
 ## Smallest useful proof
 

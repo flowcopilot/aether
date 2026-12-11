@@ -94,6 +94,7 @@ async fn expired_outbox_task(world: &mut World) {
     .await;
 }
 
+#[when("the node starts with no hub configured")]
 async fn node_starts(world: &mut World) {
     let command = node_serve(world);
     start(world, command).await;
@@ -113,13 +114,6 @@ async fn node_starts_with_owner_page(world: &mut World) {
 async fn node_starts_with_invite_name(world: &mut World, name: String) {
     let mut command = node_serve(world);
     command.args(["--invite-name", &name]);
-    start(world, command).await;
-}
-
-#[when("the node starts without a hub")]
-async fn node_starts_without_hub(world: &mut World) {
-    let mut command = node_serve(world);
-    command.args(["--hub-url", "off"]);
     start(world, command).await;
 }
 

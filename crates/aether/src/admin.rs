@@ -294,13 +294,8 @@ impl ChangeRequest {
     }
 }
 
-pub(crate) fn normalized_hub(url: &str) -> Result<Option<String>, AdminError> {
-    let url = url.trim().trim_end_matches('/');
-    if url == crate::hub_client::HUB_OFF {
-        Ok(Some(url.to_owned()))
-    } else {
-        crate::hub_client::hub_setting(url).map_err(|_| AdminError::InvalidField("url"))
-    }
+pub(crate) fn normalized_hub(url: &str) -> Result<String, AdminError> {
+    crate::hub_client::hub_setting(url).map_err(|_| AdminError::InvalidField("url"))
 }
 
 fn valid(value: &str, field: &'static str) -> Result<(), AdminError> {
@@ -848,7 +843,7 @@ impl Administration {
             }
             ChangeRequest::Hub { url } => {
                 let url = normalized_hub(url)?;
-                Some(self.store.apply_hub(url.as_deref(), actor, revision))
+                Some(self.store.apply_hub(Some(&url), actor, revision))
             }
             _ => None,
         };
@@ -1017,9 +1012,7 @@ impl Administration {
             }
             ChangeRequest::Hub { url } => {
                 let url = normalized_hub(url)?;
-                self.store
-                    .confirm_pending_hub(id, revision, url.as_deref())
-                    .map(|()| None)
+                self.store.confirm_pending_hub(id, revision, Some(&url)).map(|()| None)
             }
             _ => self.store.confirm_pending_change(id, revision).map(Some),
         };
@@ -1157,15 +1150,12 @@ impl Administration {
                 detail: (change.kind == ChangeKind::Hub)
                     .then(|| normalized_hub(&change.value).ok())
                     .flatten()
-                    .map(|url| match url.as_deref() {
-                        Some(crate::hub_client::HUB_OFF) => {
+                    .map(|url| {
+                        if url == crate::hub_client::HUB_OFF {
                             "Turn name hub access off".to_owned()
+                        } else {
+                            format!("Use {url} as the name hub")
                         }
-                        Some(url) => format!("Use {url} as the name hub"),
-                        None => format!(
-                            "Use {} as the name hub",
-                            crate::hub_client::DEFAULT_HUB_URL
-                        ),
                     }),
             })
             .collect())

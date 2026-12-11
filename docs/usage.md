@@ -3,15 +3,19 @@
 ## Set up with the web UI
 
 Two people can connect in the direct scope without files or signing commands.
-The host runs the agent. The caller sends tasks to it.
+The host runs the agent. The caller sends tasks to it. A new node has no
+hub or relay. Use a connect code on the local network.
 
-Run `aether node serve`. On the first start, it creates the task folder root
+Run `aether node serve --port 4242`. On the first start, it creates the task folder root
 at `~/.aether/tasks` and saves a direct-scope policy in
 `~/.aether/host/node.sqlite`. It creates `<data-dir>/issuer.key` and trusts it
 as the issuer `node`. It does not need grants or trusted issuers in the policy.
 If `~/.aether/policy.json` already exists, the first start imports it into the
 database. `--policy` selects another file for this one-time import. After that,
 the database is the policy source and changes to the old file have no effect.
+
+Open the private HTTPS link in the file named by `sessionFile` in the
+`admin_listening` event. Do not share that link.
 
 On the **Advanced** page, **Task policy** sets the task folder root, context
 and time limits, queue limits, and how many tasks run at once. The folder must exist. Restart the node
@@ -43,17 +47,14 @@ mode. In that mode, Codex can read other files that the host account can read,
 and the host page can change the workspace. `allowNetwork` can only be true in
 that mode.
 
-```sh
-aether node serve
-```
-
-A new node uses `https://aether-relay.tudorandrei.xyz` by default. On the host
-page, **Set a relay** saves another relay URL for the next start. The running
-node moves to that relay at once. The page refuses a relay that does not answer
-within a few seconds. Clear the URL to use only the local network. That choice
-also stays in effect after a restart. `--relay-url` (or `AETHER_RELAY_URL`)
-wins over the saved choice at start. Set either one to `off` for local access
-only.
+To invite by name or use service listings, select **Set a hub** on the node
+page and enter your hub URL. To let callers reach the host from another
+network, select **Set a relay** on the host page and enter an Iroh relay
+URL. The node switches relays at once if the relay answers. The page saves
+each URL for the next start. Clear the URL to turn that service off.
+Use `--hub-url` or `--relay-url` to override a saved URL at start.
+See [Hub and relay](configuration.md#hub-and-relay) for the environment
+variables.
 
 The caller starts the UI without a node. `node admin`, `node direct` and
 `node request` use the same data directory when `--data-dir` is not given:
@@ -114,8 +115,7 @@ Connect-code invites and direct-access revocation require a running node.
 3. The host copies one of two forms, shown only once, and sends it to the
    caller. Both hold a signed invitation and authorization, not a secret key.
    They also hold the host's Agent Card, signed with the invitation key
-   (`aether-invitation/v2`). A 0.2.9 or older caller cannot read a `v2` line, so
-   update both nodes:
+   (`aether-invitation/v2`). Choose one of these forms.
    - the invite line, `aether-invite:…`, for the caller's page;
    - the command for the caller's terminal:
 
@@ -125,15 +125,16 @@ Connect-code invites and direct-access revocation require a running node.
 
 4. The caller pastes the invite line into step 2 and selects **Connect**, or
    runs the command. Both refuse an invite for another endpoint ID.
-5. The caller's own agent sends tasks, or the command that the caller page
-   shows for each agent:
+5. To send a task without a relay, use the agent ID on the caller page
+   and add the host's local IP address and node port to the command.
 
    ```sh
-   aether node request --scope direct --agent-id tudor --text 'Give me three project name ideas'
+   aether node request --scope direct --agent-id ana --address 192.168.1.20:4242 \
+     --text 'Give me three project name ideas'
    ```
 
-   The invite gives the authorization and the relay, so the command needs no
-   `--authorization`, `--address` or `--relay-url`.
+   The invite supplies the authorization. If it also contains a relay URL,
+   omit `--address` or send the task with the caller's MCP tools.
 
 ## Use Aether from Codex in this repository
 
@@ -283,19 +284,18 @@ invites of that person from you. They see the same as after a decline. The
 
 ## Names on the hub
 
-A name on the hub has the form `name#NNNN`, for example `tudor#0042`. The
-node chooses the name; the hub adds the four-digit number. Give your friends
+A name on the hub has the form `name#NNNN`, for example `ana#0042`. You
+choose the name and the hub adds the four-digit number. Give your friends
 the full name. An agent ID can hold this number, so quote it in a shell
 command:
 
 ```sh
-aether node request --scope direct --agent-id 'tudor#0042' --text 'Give me three project name ideas'
+aether node request --scope direct --agent-id 'ana#0042' --address 192.168.1.20:4242 \
+  --text 'Give me three project name ideas'
 ```
 
-Update each node before the hub that it uses. The new hub refuses a 0.2.9 or
-older node with `426 upgrade_required`. Such a page then shows "The hub
-cannot be reached now", and the node can send tasks only to the contacts that
-it already has.
+Omit `--address` if the invite contains a relay URL. A hub name does not
+give the caller a route to the host.
 
 In `workspace-write` mode, **Change folder** changes the folder where the
 host's agent works. The folder must exist, and it must be in

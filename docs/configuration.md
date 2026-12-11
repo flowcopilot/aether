@@ -1,5 +1,20 @@
 # Node configuration
 
+## Hub and relay
+
+A new node has no hub and no relay. People can exchange connect codes
+without a hub. Without a relay, the caller must use the host's local IP
+address and node port with `aether node request --address`.
+
+| To enable | Start option | Node page |
+| --- | --- | --- |
+| Aether hub for names, invites by name, and listings | `--hub-url <url>` or `AETHER_HUB_URL` | **Set a hub** |
+| Iroh relay so callers can reach the host from another network | `--relay-url <url>` or `AETHER_RELAY_URL` | **Set a relay** |
+
+Use the start options with `aether node serve`. The start options override
+the saved settings. To turn a service off, clear its URL on the node page
+or use `off` as its start option value. The hub and relay are independent.
+
 ## Agent adapters
 
 A node gives each admitted task to one agent. The policy field `adapter`

@@ -8,8 +8,6 @@ use aether_store::StoreError;
 use super::TransportError;
 use crate::settings::{Setting, store_setting};
 
-const DEFAULT_RELAY_URL: &str = "https://aether-relay.tudorandrei.xyz";
-
 /// The value that keeps a node on the local network, in the settings and
 /// in the owner's input.
 pub const RELAY_OFF: &str = "off";
@@ -54,7 +52,7 @@ pub async fn apply_relay(
 }
 
 /// The owner's relay choice, kept for the next start. `None` keeps the
-/// node on the local network. A new node has the deployed relay.
+/// node on the local network. This is the default.
 pub struct Relay;
 
 impl Setting for Relay {
@@ -62,7 +60,7 @@ impl Setting for Relay {
     type Value = Option<String>;
 
     fn absent() -> Result<Self::Value, StoreError> {
-        Ok(Some(DEFAULT_RELAY_URL.to_owned()))
+        Ok(None)
     }
 
     fn decode(stored: String) -> Result<Self::Value, StoreError> {
@@ -98,12 +96,9 @@ mod tests {
     use crate::settings::{setting, store_setting};
 
     #[test]
-    fn relay_uses_the_deployed_default_until_the_owner_changes_it() {
+    fn relay_is_off_by_default_and_a_saved_url_enables_it() {
         let directory = tempfile::tempdir().expect("directory must create");
-        assert_eq!(
-            setting::<Relay>(directory.path()).ok().flatten().as_deref(),
-            Some("https://aether-relay.tudorandrei.xyz")
-        );
+        assert_eq!(setting::<Relay>(directory.path()).expect("read relay"), None);
 
         store_setting::<Relay>(
             directory.path(),
@@ -111,12 +106,12 @@ mod tests {
         )
         .expect("relay choice must save");
         assert_eq!(
-            setting::<Relay>(directory.path()).ok().flatten().as_deref(),
+            setting::<Relay>(directory.path()).expect("read relay").as_deref(),
             Some("https://other.example.com")
         );
 
         store_setting::<Relay>(directory.path(), &None)
             .expect("local choice must save");
-        assert_eq!(setting::<Relay>(directory.path()).ok().flatten(), None);
+        assert_eq!(setting::<Relay>(directory.path()).expect("read relay"), None);
     }
 }

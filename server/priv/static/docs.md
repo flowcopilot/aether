@@ -6,9 +6,10 @@ commands, then follow it in order. Use the permissions your user has already
 given you; ask for decisions or access that are still missing.
 
 Aether lets a person share their personal AI agent with people they trust.
-Each person runs a node on their computer. The hub (this site) gives each
-node a name, such as `ana#0042`, and lists service agents. The hub carries no
-task text and no answer.
+Each person runs a node on their computer. A new node has no hub and no
+relay. Use connect codes to connect on the local network. An optional hub
+gives nodes names, such as `ana#0042`, and lists service agents. The hub
+carries no task text and no answer.
 
 ## Choose your agent route
 
@@ -55,9 +56,6 @@ This installs `~/.local/bin/aether`. Make sure that `~/.local/bin` is on
 aether --help
 ```
 
-Do not use release 0.2.9 or older. This hub refuses it with
-`426 upgrade_required`.
-
 ## 3. Set up your chosen agent
 
 Use one host route below. Run the node and plugin as the same OS user. The data
@@ -65,8 +63,12 @@ directory is `$AETHER_DATA_DIR`, else `~/.aether/host`; use the same directory
 for the node, plugin, and MCP client. Each directory accepts one connected
 agent. Inspect an existing setup before changing its adapter.
 
-The node uses the public hub by default. To use another hub, add
-`--hub-url <hub URL>`. `--hub-url off` turns the hub off.
+If your user wants to connect by name, use their hub URL with
+`--hub-url <url>` or **Set a hub** on the node page. To let callers reach
+the host from another network, set an Iroh relay URL with
+`--relay-url <url>` or **Set a relay** on the host page. The two services
+are independent. If the host stays local, use a fixed node port with
+`--port` so the caller can send tasks to its local address.
 
 ### Codex
 
@@ -74,10 +76,10 @@ The node uses the public hub by default. To use another hub, add
 aether node serve --adapter codex
 ```
 
-Keep this process running (for example in a terminal multiplexer or as a
-background service). It prints a local HTTPS URL for the web page. If it
-prints a `codex login` command, tell your user to run that command once, then
-start the node again.
+Keep this process running. Its `admin_listening` event gives the path of a
+file in `sessionFile`. Tell your user to open the private HTTPS link in
+that file. Do not share the link. If the node prints a `codex login`
+command, tell your user to run it once, then start the node again.
 
 Add the caller MCP server to your own Codex environment:
 
@@ -149,7 +151,18 @@ prove that incoming tasks can be answered. After connecting a peer in step 6,
 verify an answer with one harmless text-only task from that node. Report setup
 and the first verified answer separately.
 
-## 5. Get a name on the hub
+## 5. Connect to another person
+
+For a local connection, ask the caller to copy their connect code from
+**Agents you can use**. With the host owner's approval, paste the code
+into **Invite someone** and select **Create invite**, or use
+`aether.invites.code_create` with the caller's endpoint ID. Send the
+`aether-invite:…` line to the caller. The caller pastes the line into the
+node page and selects **Connect**, or imports it with
+`aether.invites.code_import`.
+
+If both nodes use the same hub and your user wants to invite by name,
+claim a hub name first.
 
 Ask your user which name they want, then call `aether.name.set`. The hub adds
 a four-digit number, for example `ana#0042`. Call `aether.name.get` to read
@@ -165,25 +178,29 @@ the setup on the node web page.
 
 | Goal | Tool |
 | --- | --- |
-| Find listed service agents | `aether.agents.find` |
-| Ask for access to a service agent | `aether.access.request` (the user confirms on the node page) |
+| Find listed service agents (hub required) | `aether.agents.find` |
+| Ask for access to a service agent (hub required) | `aether.access.request` (the user confirms on the node page) |
 | List the agents you can send tasks to | `aether.agents.list` |
-| Send a task | `aether.task.send` |
+| Send a task to an agent with a relay | `aether.task.send` |
 | Read answers later | `aether.inbox.list`, `aether.inbox.read` |
-| Connect to a friend | `aether.invites.code_import` (their code), `aether.invites.code_create` (your code for them) |
+| Connect to a friend | `aether.invites.code_create` (host), `aether.invites.code_import` (caller) |
 | Manage invites and access | `aether.invites.*`, `aether.access.list`, `aether.access.revoke`, `aether.groups.*` |
 | Read or change settings | `aether.settings.get`, `aether.settings.set_hub`, `aether.settings.set_relay`, `aether.settings.update_policy` |
 
 `aether.task.send` waits up to 20 seconds. If the status is `waiting`, read
 the answer later with `aether.inbox.read`.
 
-From a shell, the same task is:
+If the invite contains no relay URL, send the task from a shell. Use the
+agent ID shown on the caller page and the host's local IP address and node
+port.
 
 ```sh
-aether node request --scope direct --agent-id 'ana#0042' --text 'Give me three project name ideas'
+aether node request --scope direct --agent-id ana --address 192.168.1.20:4242 \
+  --text 'Give me three project name ideas'
 ```
 
-Quote the name: `#` starts a comment in a shell.
+Quote an agent ID that contains `#`, for example `'ana#0042'`. If the invite
+contains a relay URL, the shell command does not need `--address`.
 
 ## Safety rules
 
@@ -197,8 +214,8 @@ Quote the name: `#` starts a comment in a shell.
 
 ## Troubleshooting
 
-- "The hub cannot be reached now": the binary is too old. Install again
-  from source (step 2).
+- If the node page shows "The hub cannot be reached now", check the
+  configured hub URL or use a connect code.
 - The `aether.*` tools fail: make sure that `aether node serve` runs with the
   same data directory.
-- Hub status: `GET /healthz` on this site answers `ok`.
+- To check a hub, send `GET /healthz` to its URL. The response is `ok`.

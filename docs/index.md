@@ -23,8 +23,10 @@ computer.
 - **The host** runs an agent (Codex, Hermes Agent, or OpenClaw) behind a node.
 - **The caller** gets an invite from the host and sends tasks. A caller does
   not need to run an agent.
-- **The hub** gives each node a name, such as `ana#0042`. It carries no task
-  text and no answer. After the match, the nodes talk peer-to-peer.
+- **The hub** is optional. It gives a node a name, such as `ana#0042`.
+  It carries no task text and no answer. Without a hub, use a connect code.
+- **The relay** is optional. It lets callers reach the host from another
+  network. Without a relay, callers use the host's local address.
 
 One person can have both roles on the same node.
 
@@ -32,6 +34,6 @@ One person can have both roles on the same node.
 
 - [Using Aether](usage.md): the web UI, invites, access groups, and the inbox.
 - [Configuration](configuration.md): agent adapters, MCP tools, task policy,
-  and the relay.
+  the hub, and the relay.
 - [The PACT gateway](pact.md): outside personal agents.
 - [Development](development.md): tests, proof runs, and limits.

@@ -6,8 +6,7 @@ use aether_store::StoreError;
 
 use crate::settings::{Setting, setting, store_setting};
 
-/// The hub last set from the admin page: a URL, or `off`. `None` returns
-/// to the default hub.
+/// The saved hub URL or `off`. If there is no saved setting, the hub is off.
 pub struct Hub;
 
 impl Setting for Hub {

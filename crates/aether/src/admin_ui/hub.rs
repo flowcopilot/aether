@@ -42,8 +42,8 @@ use crate::{
         input::input,
     },
     hub_client::{
-        Account, AgentKind, Block, DEFAULT_HUB_URL, HubClient, HubError, Invite,
-        Origin, OwnerLink, Role, Status, valid_full_name, valid_name_part,
+        Account, AgentKind, Block, HUB_OFF, HubClient, HubError, Invite, Origin,
+        OwnerLink, Role, Status, valid_full_name, valid_name_part,
     },
     hub_membership::{hub_message, keep_hub_name, new_approval, offer},
 };
@@ -1102,8 +1102,8 @@ pub(super) async fn hub_setting(
             action: "/hub/url",
             name: "Hub URL",
             control: "hub_url",
-            hint: format!("The public hub is {DEFAULT_HUB_URL}. Leave it empty to turn names off."),
-            placeholder: DEFAULT_HUB_URL,
+            hint: "The hub is off until you set a URL. To turn it off, clear this field and save.",
+            placeholder: "https://hub.example",
             value: url.clone().unwrap_or_default(),
             error: error,
             missing: url.is_none(),
@@ -1126,27 +1126,23 @@ pub(super) struct HubUrlForm {
     hub_url: String,
 }
 
-/// Changes the hub of this page and keeps it for the next start. An empty
-/// URL turns the hub off; the public hub is kept as "no setting", so it
-/// follows the default.
+/// Changes the hub of this page and saves it for the next start. An empty
+/// URL turns the hub off.
 #[page(POST "/hub/url")]
 pub(super) async fn hub_url(
     cx: &Cx,
     Form(form): Form<HubUrlForm>,
 ) -> TopcoatResult<impl View> {
     let page = admin_page(cx, "this page has no hub").await?;
-    let data_dir = page.data_dir.clone();
-    let url = form.hub_url.trim().trim_end_matches('/');
-    let chosen = crate::hub_client::hub_setting(url).ok().and_then(|stored| {
-        if url.is_empty() {
-            Some((stored, None))
-        } else {
-            HubClient::for_data_dir(url, &data_dir).ok().map(|hub| (stored, Some(hub)))
-        }
+    let chosen = crate::hub_client::hub_setting(&form.hub_url).and_then(|url| {
+        let hub = (url != HUB_OFF)
+            .then(|| HubClient::for_data_dir(&url, &page.data_dir))
+            .transpose()?;
+        Ok((url, hub))
     });
     let setting_error = match chosen {
-        Some((_, hub)) => {
-            let change = crate::admin::ChangeRequest::Hub { url: url.to_owned() }
+        Ok((url, hub)) => {
+            let change = crate::admin::ChangeRequest::Hub { url }
                 .into_change()
                 .map_err(|_| bad_request("the hub URL is invalid"))?;
             super::administration(cx)
@@ -1155,7 +1151,7 @@ pub(super) async fn hub_url(
             page.set_hub(hub);
             String::new()
         }
-        None => "Use an https:// address, such as the public hub.".to_owned(),
+        Err(_) => "Enter an HTTPS hub URL, or leave this field empty.".to_owned(),
     };
     Ok(view! { hub_form_screen(notice: Notice::HubSetting(setting_error)) })
 }

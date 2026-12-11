@@ -48,12 +48,10 @@ not available). Run the checks for the parts that you changed:
 - Hermes plugin: `mise run hermes-plugin-test`. Say if the adapter tests
   skipped because Hermes was not on PYTHONPATH.
 - Product features (features/): `mise run features`.
-- Node to node: `cargo test -p aether --test features -- --tags @node-to-node`, the two-node run in
-  LOCAL-TEST.md, or `mise run container-proof` for the direct and relay
+- Node to node: `cargo test -p aether --test features -- --tags @node-to-node`
+  or `mise run container-proof` for the direct and relay
   paths. Tests with the real Codex binary run only with
   `AETHER_RUN_LIVE_CODEX=1`.
-- Promo film (promo/signal): `npm run lint`, `npm run build`, and a still
-  or `mise run film` for a visual change.
 
 For test changes, state the distinct regression protected or surviving
 coverage after removal, and material runtime cost changes with costs
@@ -69,7 +67,7 @@ Do not commit them.
 ## Merge danger
 
 **Door:** <!-- one-way (hard to undo: a migration in crates/aether-store/migrations or server/priv/repo/migrations, a protocol, invite, or key format that released nodes read, a hub deploy) or two-way (a revert fixes it) -->
-**Blast radius:** <!-- one word, e.g. none, promo, hub, relay, one node, all nodes -->
+**Blast radius:** <!-- one word, e.g. none, hub, relay, one node, all nodes -->
 
 <!--
 One or two sentences on what could break and for whom. Answer these when
@@ -92,8 +90,7 @@ Manual steps in order. Delete if none. For example:
    tell users to update.
 2. Back up the hub database, then deploy the hub. Follow "Before an
    upgrade" in server/README.md.
-3. Rebuild and deploy the relay image (Dockerfile.relay,
-   compose.coolify.yml).
+3. Rebuild and deploy the relay image (Dockerfile.relay).
 4. Owners update with their installation method (see docs/installation.md)
    and restart `aether node serve`.
 -->

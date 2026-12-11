@@ -109,7 +109,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_read_error_does_not_fall_back_to_the_public_hub() {
+    fn a_store_read_error_does_not_hide_the_failure() {
         let directory = tempfile::tempdir().expect("directory");
         store_setting::<Hub>(directory.path(), &Some(HUB_OFF.to_owned()))
             .expect("store hub off");

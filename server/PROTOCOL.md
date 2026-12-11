@@ -49,8 +49,9 @@ The host uses its full name as its agent ID, so a caller sends tasks with
 ## Request signing
 
 A node sends the protocol header (`headers.protocol`) with the version
-`protocol` on every request. The hub refuses a `/v1` request without it
-with `upgrade_required`; only `GET /v1/hub` is accepted without the header.
+`protocol` on every request. The hub returns `426 upgrade_required` for a
+`/v1` request if the header is missing or does not give one supported
+version. `GET /v1/hub` does not require the header.
 The header is not in the signed message, and the hub checks it before the
 signature.
 
@@ -93,7 +94,7 @@ its code in `errors`.
 | `taken` | No number is free for this name |
 | `limit` | The node is at a limit, such as `limits.maxBlocks` blocks |
 | `too_large` | The body is larger than `limits.maxBodyBytes` |
-| `upgrade_required` | The request has no protocol header: the node is older than the hub |
+| `upgrade_required` | The protocol header is missing or does not give one supported version |
 | `rate_limited` | A request is over one of the rate limits below |
 | `unavailable` | The hub cannot serve the answer now; try again after `retry-after` seconds |
 
@@ -665,9 +666,9 @@ network, so the public hub must use HTTPS.
 - `GET /v1/hub` names the protocol of the hub: `{"protocol": 2}`. A hub of
   the first release answers `404 not_found`, which a node reads as
   protocol 1.
-- A node sends `x-aether-protocol: 2` on every `/v1` request. The hub
-  answers a request without it with `426 upgrade_required`. So this hub
-  refuses 0.2.9 and older nodes: update every node before its hub.
+- A node sends `x-aether-protocol: 2` on every `/v1` request. Except for
+  `GET /v1/hub`, the hub returns `426 upgrade_required` if that header is
+  missing or does not give one supported version.
 - Names are `name#NNNN`, and paths name an account with two segments.
 - New: agent types, name search, people lookup, listings and search,
   access requests, blocks, owner links and account deletion.

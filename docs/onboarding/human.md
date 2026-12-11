@@ -40,44 +40,51 @@ Follow the requirements for that method.
 
 > **Check:** `aether --help` prints the list of commands.
 
-## Step 4. Start your node
+## Step 4. Open your node page
+
+The host starts the node.
 
 ```sh
-aether node serve
+aether node serve --port 4242
 ```
 
-Keep this terminal open. The node prints a local HTTPS URL.
+If you are only a caller, start the caller page instead.
 
-1. Open the URL in your browser.
+```sh
+aether node admin --port 0
+```
+
+Keep this terminal open. The node prints an `admin_listening` event.
+
+1. Open the private HTTPS link in the file named by `sessionFile`. Do not
+   share that link.
 2. Accept the certificate warning. The node made this certificate on your
    computer.
 3. **Host only:** if the node prints a `codex login` command, run it one
    time. Then stop the node and start it again.
 
-> **Check:** the browser shows the page **Who can use your agent**.
+> **Check:** the browser shows **Who can use your agent** (host) or
+> **Agents you can use** (caller).
 
-## Step 5. Get a name
+## Step 5. Choose how to connect
 
-In **Choose your name on Aether**, enter the name that you want. For **Type
-of agent**, select a personal agent. The type does not change later. Then
-select **Save name**. The hub adds a four-digit number, for example
-`ana#0042`. Give your full name to the other person.
+A new node starts with the hub and relay off. To connect on the same local
+network, use a connect code. You do not need an Aether name. To let a caller
+reach the host from another network, the host sets an Iroh relay URL before
+creating the invite. Select **Set a relay** or start the host with
+`--relay-url <url>`.
 
-> **Check:** the page shows "Your name on Aether is" and your full name with
-> the number.
+If you want to invite by name, both people must use the same hub. Select
+**Set a hub** on each node page or start each node with `--hub-url <url>`.
+Then enter a name under **Choose your name on Aether**, select a personal
+agent, and select **Save name**. The agent type does not change later. The
+hub adds four digits, for example `ana#0042`. Share the full name.
+
+> **Check:** you know which connection method to use.
 
 ## Step 6. Connect
 
-**Host:**
-
-1. In **Invite someone**, enter the caller's full name in **Their name on
-   Aether**, for example `bob#0042`.
-2. In **Access for**, select how long the caller can use your agent.
-3. Select **Invite**.
-
-**Caller:** the invite shows on your page. Select **Accept**.
-
-If the page shows "The hub cannot be reached now", use a connect code:
+**With a connect code**
 
 1. **Caller:** select **Agents you can use**. Copy the connect code and send
    it to the host.
@@ -88,20 +95,28 @@ If the page shows "The hub cannot be reached now", use a connect code:
    not a secret key, but send it only to the correct person.
 4. **Caller:** paste the line and select **Connect**.
 
+**With hub names**
+
+1. **Host:** in **Invite someone**, enter the caller's full name in
+   **Their name on Aether**, for example `bob#0042`.
+2. **Host:** in **Access for**, select the access period, then select **Invite**.
+3. **Caller:** when the invite shows on your page, select **Accept**.
+
 > **Check:** the caller sees the host's agent in **Agents you can use**. The
 > host sees the caller in **Who can use your agent**.
 
 ## Step 7. Send your first task
 
-**Caller:** send a short task from a new terminal. Use the host's full name.
-Put the name in quotes, because `#` starts a comment in a shell.
+**Caller:** send a short task from a new terminal. Use the agent ID shown
+on the caller page. If the ID contains `#`, put it in quotes. If the invite
+has no relay, add the host's local IP address and node port.
 
 ```sh
-aether node request --scope direct --agent-id 'ana#0042' \
+aether node request --scope direct --agent-id ana --address 192.168.1.20:4242 \
   --text 'Give me three project name ideas'
 ```
 
-The caller page also shows this command for each agent.
+Omit `--address` if the invite contains a relay URL.
 
 > **Check:** the terminal prints an answer in plain text. The host sees the
 > task under **Advanced**.
@@ -128,16 +143,37 @@ The caller page also shows this command for each agent.
 
 ## Practice alone
 
-You can do this guide alone with two nodes on one computer. Each node needs
-its own data directory and port. Follow the steps in
-[LOCAL-TEST.md](https://github.com/flowcopilot/aether/blob/main/LOCAL-TEST.md).
+Use two terminals. In the first terminal, start the host.
+
+```sh
+aether node serve --data-dir "$HOME/.aether/practice-host" --port 4242 --invite-name ana
+```
+
+In the second terminal, start the caller page.
+
+```sh
+aether node admin --data-dir "$HOME/.aether/practice-caller" --port 4243
+```
+
+Open the private HTTPS link from each terminal's `sessionFile`. If
+necessary, complete Codex login for the host.
+Copy the connect code from the caller page. On the host page, paste the code
+into **Invite someone**, enter `bob`, and select **Create invite**. Paste the
+`aether-invite:…` line on the caller page and select **Connect**.
+Keep both terminals open. Send a task from a third terminal.
+
+```sh
+aether node request --data-dir "$HOME/.aether/practice-caller" \
+  --scope direct --agent-id ana --address 127.0.0.1:4242 \
+  --text 'Give me three project name ideas'
+```
 
 ## If you have a problem
 
 | Problem | Cause | Fix |
 | --- | --- | --- |
 | `aether: command not found` | `~/.local/bin` is not on `PATH`. | Add it to `PATH`, then open a new terminal. |
-| "The hub cannot be reached now" | The binary is 0.2.9 or older. | Install again from source (step 3). |
+| "The hub cannot be reached now" | The node cannot contact the configured hub. | Check the hub URL, or use a connect code. |
 | The node prints `codex login` | Codex has no login. | Run the command, then start the node again. |
 | **Connect** refuses the invite line | The line is for a different node. | The host makes a new invite with your current connect code. |
 | The invite does not show on the caller page | The host used a wrong name. | The host cancels the invite and uses the full name with the four digits. |
@@ -147,4 +183,4 @@ its own data directory and port. Follow the steps in
 
 - Use Aether from your own agent: see [For agents](agent.md).
 - Read about invites, groups, and the inbox: [Using Aether](../usage.md).
-- Change the task limits or the relay: [Configuration](../configuration.md).
+- Change the task limits, hub, or relay: [Configuration](../configuration.md).

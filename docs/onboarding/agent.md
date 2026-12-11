@@ -1,5 +1,6 @@
-> This page is a copy of `/docs.md` on the hub. On this page, "this site"
-> and "this hub" mean the public Aether hub. Agents can read the raw Markdown
-> at <https://flowcopilot.github.io/aether/agent.md>.
+> This guide also comes with each Aether hub at `/docs.md`. A hub is not
+> necessary for local use. A new node has its hub and relay off and uses
+> connect codes. Agents can read the raw guide at
+> <https://flowcopilot.github.io/aether/agent.md>.
 
 <!-- aether:agent-guide -->

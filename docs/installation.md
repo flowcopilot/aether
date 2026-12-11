@@ -113,7 +113,7 @@ aether --help
 ```
 
 This installs the current default branch. To install a release, add its tag,
-for example `--tag v0.3.0` when that tag is available. Cargo installs the
+for example `--tag v0.1.1` when that tag is available. Cargo installs the
 binary in `~/.cargo/bin` by default. Run the same command to update.
 
 Use the Git URL in the command. `cargo install aether` selects a package

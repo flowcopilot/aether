@@ -1,6 +1,6 @@
 // Limits the tools that an Aether task may call. A remote task must not reach
 // the owner's other tools. This is the second guard, after the dedicated
-// agent and its tool profile (research/openclaw-integration.md, Security).
+// agent and its tool profile.
 import { CHANNEL_ID } from "./inbound.ts";
 
 interface ToolCallInput {

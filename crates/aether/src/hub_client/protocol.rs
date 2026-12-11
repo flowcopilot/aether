@@ -12,7 +12,6 @@ pub const PROTOCOL_HEADER: &str = "x-aether-protocol";
 pub const ENDPOINT_HEADER: &str = "x-aether-endpoint";
 pub const TIME_HEADER: &str = "x-aether-time";
 pub const SIGNATURE_HEADER: &str = "x-aether-signature";
-pub const DEFAULT_HUB_URL: &str = "https://aether-hub.tudorandrei.xyz";
 pub const HUB_OFF: &str = "off";
 pub const MAX_SKEW_SECONDS: u64 = 300;
 pub const MAX_BODY_BYTES: usize = 16_384;
@@ -257,19 +256,19 @@ mod tests {
         ACCESS_DAYS_MAX, ACCESS_DAYS_MIN, AGENT_SEARCH_LIMIT_DEFAULT,
         AGENT_SEARCH_LIMIT_MAX, AGENT_SEARCH_LIMIT_MIN, AGENT_SEARCH_MAX_QUERY_CHARS,
         AGENT_SEARCH_MAX_WORDS, AGENT_SEARCH_MIN_WORD_CHARS, DEFAULT_ACCESS_DAYS,
-        DEFAULT_HUB_URL, ENDPOINT_HEADER, HUB_OFF, HubError, INVITE_PREFIX,
-        INVITE_SECONDS, LISTING_HIDDEN_CODEPOINTS, MAX_BLOCKS, MAX_BODY_BYTES,
-        MAX_DIRECTORY_AGENTS, MAX_INVITE_BYTES, MAX_LISTED_REQUESTS, MAX_LISTING_BYTES,
-        MAX_LISTING_DAYS, MAX_LISTING_DESCRIPTION, MAX_LISTING_SKILL_DESCRIPTION,
-        MAX_LISTING_SKILL_ID, MAX_LISTING_SKILL_NAME, MAX_LISTING_SKILLS,
-        MAX_LISTING_TAG, MAX_LISTING_TAGS, MAX_OPEN_CLAIMS, MAX_OPEN_REQUESTS,
-        MAX_OWNER_LINKS, MAX_SKEW_SECONDS, MAX_WAIT_SECONDS, NAME_NUMBER_DIGITS,
-        NAME_NUMBER_MAX, NAME_NUMBER_MIN, NAME_PART_PATTERN, OFFER_DAYS,
-        OWNER_CLAIM_SECONDS, OWNER_LINK_MAX_DAYS, PRESENCE_KEEP_SECONDS,
-        PRESENCE_LAST_SEEN_STEP_SECONDS, PRESENCE_ONLINE_SECONDS, PROTOCOL_HEADER,
-        PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, SIGNATURE_HEADER, TIME_HEADER,
-        hub_request_message, hub_sign_target, listing_bytes_match_handle,
-        listing_message, owner_claim_message, owner_confirm_message, wire_error,
+        ENDPOINT_HEADER, HUB_OFF, HubError, INVITE_PREFIX, INVITE_SECONDS,
+        LISTING_HIDDEN_CODEPOINTS, MAX_BLOCKS, MAX_BODY_BYTES, MAX_DIRECTORY_AGENTS,
+        MAX_INVITE_BYTES, MAX_LISTED_REQUESTS, MAX_LISTING_BYTES, MAX_LISTING_DAYS,
+        MAX_LISTING_DESCRIPTION, MAX_LISTING_SKILL_DESCRIPTION, MAX_LISTING_SKILL_ID,
+        MAX_LISTING_SKILL_NAME, MAX_LISTING_SKILLS, MAX_LISTING_TAG, MAX_LISTING_TAGS,
+        MAX_OPEN_CLAIMS, MAX_OPEN_REQUESTS, MAX_OWNER_LINKS, MAX_SKEW_SECONDS,
+        MAX_WAIT_SECONDS, NAME_NUMBER_DIGITS, NAME_NUMBER_MAX, NAME_NUMBER_MIN,
+        NAME_PART_PATTERN, OFFER_DAYS, OWNER_CLAIM_SECONDS, OWNER_LINK_MAX_DAYS,
+        PRESENCE_KEEP_SECONDS, PRESENCE_LAST_SEEN_STEP_SECONDS,
+        PRESENCE_ONLINE_SECONDS, PROTOCOL_HEADER, PROTOCOL_VERSION,
+        PROTOCOL_VERSION_HEADER, SIGNATURE_HEADER, TIME_HEADER, hub_request_message,
+        hub_sign_target, listing_bytes_match_handle, listing_message,
+        owner_claim_message, owner_confirm_message, wire_error,
     };
     use crate::hub_client::valid_name_part;
 
@@ -435,7 +434,6 @@ mod tests {
             names["numberDigits"].as_u64(),
             Some(u64::try_from(NAME_NUMBER_DIGITS).expect("digits"))
         );
-        assert_eq!(DEFAULT_HUB_URL, "https://aether-hub.tudorandrei.xyz");
         assert_eq!(HUB_OFF, "off");
         let errors = contract()["errors"].as_object().expect("errors");
         for (code, status) in errors {

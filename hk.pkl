@@ -35,6 +35,12 @@ steps {
 }
 
 hooks {
+    ["pre-commit"] {
+        fix = true
+        steps {
+            ...module.steps
+        }
+    }
     ["commit-msg"] {
         steps {
             // The same rules as cog.toml, which `cog bump` uses for releases.

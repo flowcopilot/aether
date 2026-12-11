@@ -1,8 +1,7 @@
 /* The Aether node UI's design system, mapped onto Starlight.
 
-   The token values are copied from `crates/aether/styles.css`; the rules
-   behind them are in the root `DESIGN.md`. Keep the two in step: change a
-   value there first, then here. Starlight puts its dark scheme on `:root`
+   The token values come from `crates/aether/styles.css`. Change a shared
+   token there first, then here. Starlight puts its dark scheme on `:root`
    and its light scheme on `[data-theme='light']`, so the node UI's `.dark`
    values sit on `:root` below. */
 

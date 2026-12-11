@@ -1,7 +1,8 @@
 .DS_Store
 target/
-whitepaper/*.pdf
-brief-tehnologic/*.pdf
+__pycache__/
+*.pyc
+research/
 
 # Claude Code: personal settings and a runtime lock, never shared.
 .claude/settings.local.json
@@ -14,8 +15,5 @@ brief-tehnologic/*.pdf
 # silently excludes this crate's migration sources from every commit.
 !crates/aether-store/migrations/**/*.sql
 
-# Impeccable: per-developer state and working files
-.impeccable/config.local.json
-.impeccable/hook.cache.json
-.impeccable/mocks/
-.impeccable/questions/
+# Local Impeccable files.
+.impeccable/

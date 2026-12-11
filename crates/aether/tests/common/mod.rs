@@ -25,11 +25,10 @@ use std::{
 use serde_json::Value;
 use tempfile::TempDir;
 
-/// The `aether` binary, without the public hub: local integration tests do
-/// not depend on public services.
+/// The `aether` binary without the test runner's hub or relay overrides.
 pub fn aether_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_aether"));
-    command.env("AETHER_HUB_URL", "off");
+    command.env_remove("AETHER_HUB_URL").env_remove("AETHER_RELAY_URL");
     command
 }
 
@@ -83,13 +82,10 @@ impl fmt::Debug for ServerProcess {
 }
 
 impl ServerProcess {
-    /// Starts `command` with its output piped and without the public relay.
+    /// Starts `command` with its output piped.
     pub fn spawn(command: &mut Command) -> Self {
-        let mut child = command
-            .env("AETHER_RELAY_URL", "off")
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("server process must start");
+        let mut child =
+            command.stdout(Stdio::piped()).spawn().expect("server process must start");
         let stdout = child.stdout.take().map(BufReader::new);
         Self { child, stdout }
     }
