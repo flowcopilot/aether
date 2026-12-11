@@ -647,15 +647,11 @@ async fn publish_record(
     Some((directory_publication, record))
 }
 
-/// Makes `ring` the process-wide rustls crypto provider, once.
+/// Makes `aws-lc-rs` the process-wide rustls crypto provider, once.
 ///
-/// Without a default, reqwest builds its TLS client on `aws-lc-rs`, whose
-/// first `RAND_bytes` call (the `ClientHello` random) seeds a jitter-entropy
-/// source that costs about 100 ms of CPU. `ring` draws from the operating
-/// system's generator, as `iroh` and the control service already do. A
-/// default that is already installed stays.
+/// A default that is already installed stays.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Resolves when the process is asked to stop: Ctrl-C everywhere, and on

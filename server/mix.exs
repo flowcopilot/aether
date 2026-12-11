@@ -25,9 +25,9 @@ defmodule AetherHub.MixProject do
 
   defp deps do
     [
-      {:bandit, "~> 1.13"},
+      {:bandit, "~> 1.15"},
       {:plug, "~> 1.20"},
-      {:ecto_sqlite3, "~> 0.25.0"}
+      {:ecto_sqlite3, "~> 0.27.0"}
     ]
   end
 end

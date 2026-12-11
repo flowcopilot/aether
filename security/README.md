@@ -1,22 +1,22 @@
 # Dependency security and validation
 
-The workspace lock selects rustls 0.23.46, rustls-webpki 0.103.16,
-rustls-platform-verifier 0.7.1, webpki-roots 1.0.11, and
-webpki-root-certs 1.0.11. It includes noq-proto 1.6.0 and quinn-proto 0.11.19.
+The workspace lock selects rustls 0.23.48, rustls-webpki 0.103.17,
+rustls-platform-verifier 0.7.1, webpki-roots 1.0.12, and
+webpki-root-certs 1.0.12. It includes noq-proto 1.7.0 and quinn-proto 0.11.19.
 
-The hub lock selects Bandit 1.14.1 and Thousand Island 1.6.0.
+The hub lock selects Bandit 1.15.0 and Thousand Island 1.6.0.
 
 ## Relay dependency lock
 
-`Dockerfile.relay` builds iroh-relay 1.6.0 from the published source archive.
+`Dockerfile.relay` builds iroh-relay 1.7.0 from the published source archive.
 Docker checks the archive against the SHA-256 in `Dockerfile.relay`.
 The build then replaces the published lock with `security/iroh-relay.Cargo.lock`
 and uses `--locked`. The workspace lock does not control the relay.
 
-Both Cargo locks select rustls 0.23.46, rustls-platform-verifier 0.7.1,
-aws-lc-rs 1.19.0, and aws-lc-sys 0.47.0. The relay lock selects
-rustls-webpki 0.103.17, webpki-roots 1.0.12, and webpki-root-certs 1.0.12.
-It includes noq-proto 1.6.0 but not quinn-proto. Check both locks separately.
+Both Cargo locks select rustls 0.23.48, rustls-webpki 0.103.17,
+rustls-platform-verifier 0.7.1, webpki-roots 1.0.12, webpki-root-certs 1.0.12,
+aws-lc-rs 1.19.0, and aws-lc-sys 0.47.0. The relay lock includes noq-proto
+1.7.0 and does not include quinn-proto. Check both locks separately.
 
 To refresh the relay lock:
 
@@ -60,9 +60,8 @@ This update does not change account TLS settings or deployed certificates.
 Sources:
 
 - [Rust certificate verifier advisory](https://rustsec.org/advisories/RUSTSEC-2026-0382.html)
-- [Workspace root update](https://github.com/rustls/webpki-roots/releases/tag/v%2F1.0.11)
-- [Relay root update](https://github.com/rustls/webpki-roots/releases/tag/v%2F1.0.12)
+- [Rust root update](https://github.com/rustls/webpki-roots/releases/tag/v%2F1.0.12)
 - [Bandit HTTP/2 advisory](https://github.com/mtrudel/bandit/security/advisories/GHSA-69m6-wcv4-rwcf)
 - [Bandit host validation advisory](https://github.com/mtrudel/bandit/security/advisories/GHSA-v53v-9hvg-37jf)
-- [iroh-relay 1.6.0 release record](https://crates.io/api/v1/crates/iroh-relay/1.6.0)
+- [iroh-relay 1.7.0 release record](https://crates.io/api/v1/crates/iroh-relay/1.7.0)
 - [Cloudflare customer actions](https://blog.cloudflare.com/emudhra-certificate-compromise/)

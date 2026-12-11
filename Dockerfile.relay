@@ -5,11 +5,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates openssl \
  && rm -rf /var/lib/apt/lists/*
 
-ADD --checksum=sha256:4fe759bdaf2395995b4ae7411c8a6cd2e80cf52da9bb346cccc743228593d0f6 \
-    https://static.crates.io/crates/iroh-relay/iroh-relay-1.6.0.crate /tmp/iroh-relay.crate
+ADD --checksum=sha256:36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa \
+    https://static.crates.io/crates/iroh-relay/iroh-relay-1.7.0.crate /tmp/iroh-relay.crate
 RUN mkdir /build && tar -xzf /tmp/iroh-relay.crate -C /build
-COPY security/iroh-relay.Cargo.lock /build/iroh-relay-1.6.0/Cargo.lock
-RUN cargo install --path /build/iroh-relay-1.6.0 --features server --locked
+COPY security/iroh-relay.Cargo.lock /build/iroh-relay-1.7.0/Cargo.lock
+RUN cargo install --path /build/iroh-relay-1.7.0 --features server --locked
 
 FROM debian:trixie-slim
 

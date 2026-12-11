@@ -13,7 +13,7 @@ This package is private. It is not published yet.
 
 ## Requirements
 
-- OpenClaw `2026.10.9` or later, before `2026.11.0`.
+- OpenClaw `2026.12.8` or later, before `2027.0.0`.
 - Node.js `>=24.16.0 <25` or `>=26.1.0`, as OpenClaw needs.
 - The `aether` command on your PATH. It must support
   `aether mcp serve --caller-only`. Build and install it with
@@ -32,17 +32,12 @@ Build the plugin first. OpenClaw loads the built file in `dist/`.
 ```bash
 cd integrations/openclaw-plugin
 npm ci
-npm run patch:dev-archives
 npm run build
 openclaw plugins install --link "$PWD"
 ```
 
 Then set the config (see below) and enable the plugin. A plugin that needs
 config stays disabled after install.
-
-The archive patch applies only to the OpenClaw copy in this checkout. It
-matches the Tar version in the development lockfile. Installing the built
-plugin does not patch the OpenClaw copy that loads it.
 
 ```bash
 openclaw plugins enable aether

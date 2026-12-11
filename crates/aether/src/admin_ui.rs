@@ -946,7 +946,7 @@ fn router(state: UiState) -> AxumRouter {
 fn tls_config(data_dir: &Path) -> io::Result<Arc<ServerConfig>> {
     let (certificate, key) = crate::data_dir::DataDir::new(data_dir).admin_tls()?;
     let config = ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|error| io::Error::other(error.to_string()))?

@@ -7,8 +7,7 @@ FROM ${AETHER_IMAGE} AS aether
 FROM node:26-trixie-slim AS plugin
 WORKDIR /plugin
 COPY package.json package-lock.json tsconfig.json ./
-COPY scripts ./scripts
-RUN npm ci --no-audit --no-fund && npm run patch:dev-archives
+RUN npm ci --no-audit --no-fund
 COPY index.ts ./
 COPY src ./src
 RUN npm run build

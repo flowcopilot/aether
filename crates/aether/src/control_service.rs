@@ -355,7 +355,7 @@ pub async fn serve(
     port: u16,
     handle: Handle<std::net::SocketAddr>,
 ) -> Result<(), ControlError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let data_dir = DataDir::new(data_dir);
     data_dir.create()?;
     let service = ControlService::open(data_dir.control_store())?;
