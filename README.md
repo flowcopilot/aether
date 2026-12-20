@@ -117,4 +117,4 @@ The build also publishes the shared agent guide as raw `agent.md`.
 
 ## License
 
-Aether is licensed under the [Apache License 2.0](LICENSE).
+Aether is licensed under the [Apache 2.0-NC License](LICENSE).

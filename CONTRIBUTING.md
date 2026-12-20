@@ -67,4 +67,4 @@ for pull requests that change Rust or packaging files; it does not run the
 test suite, so run it locally.
 
 By contributing, you agree that your contribution is licensed under the
-[Apache License 2.0](LICENSE).
+[Apache 2.0-NC License](LICENSE).

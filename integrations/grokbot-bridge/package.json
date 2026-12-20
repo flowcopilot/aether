@@ -1,7 +1,7 @@
 {
   "name": "@aether/grokbot-bridge",
   "version": "0.1.1",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN ../../LICENSE",
   "private": true,
   "type": "module",
   "description": "Experimental Grok Bot executor mailbox for an Aether connected node",
