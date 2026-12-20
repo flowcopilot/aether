@@ -85,7 +85,7 @@ def finalize(output, release):
         '  desc "Share your personal AI agent with people you trust"',
         '  homepage "https://github.com/flowcopilot/aether"',
         f'  version "{release}"',
-        '  license "Apache-2.0"',
+        '  license :cannot_represent',
     ]
     for system, suffix in (("macos", "apple-darwin"), ("linux", "unknown-linux-gnu")):
         formula.append(f"  on_{system} do")

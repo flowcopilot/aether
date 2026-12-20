@@ -3,7 +3,7 @@ label: Aether
 kind: platform
 version: 0.1.1
 manifest_version: 2
-license: Apache-2.0
+license: LicenseRef-Apache-2.0-NC
 description: >-
   Makes Hermes an agent on the Aether network. The aether gateway platform
   answers the tasks that the local Aether node admits, and the aether tools
