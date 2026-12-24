@@ -64,7 +64,7 @@
       "outcomes": { "task-5": "answered" }
     },
     {
-      "name": "a line over the limit from the agent closes the connection, and its tasks are lost",
+      "name": "a line over the limit from the agent that names no task closes the connection, and its tasks are lost",
       "steps": [
         { "agent": { "type": "ready", "protocol": 1 } },
         { "node": { "type": "task", "id": "task-6", "instructions": "Do the task.", "text": "hello" } },
@@ -76,7 +76,7 @@
       "outcomes": { "task-6": "lost" }
     },
     {
-      "name": "a line over the limit from the node closes the connection, and its tasks are lost",
+      "name": "a line over the limit from the node that names no task closes the connection, and its tasks are lost",
       "steps": [
         { "agent": { "type": "ready", "protocol": 1 } },
         { "node": { "type": "task", "id": "task-7", "instructions": "Do the task.", "text": "hello" } },
@@ -101,6 +101,69 @@
         { "agent": { "type": "result", "id": "task-8", "text": "late" }, "ignored": true }
       ],
       "outcomes": { "task-8": "cancelled", "task-9": "answered" }
+    },
+    {
+      "name": "an answer over the limit fails only its task",
+      "side": "node",
+      "concurrent": true,
+      "steps": [
+        { "agent": { "type": "ready", "protocol": 1, "max_tasks": 2 } },
+        { "node": { "type": "task", "id": "task-10", "instructions": "Do the task.", "text": "hello" } },
+        { "node": { "type": "task", "id": "task-11", "instructions": "Do the task.", "text": "hello" } },
+        { "agent_line_bytes": 4194305, "message": { "type": "result", "id": "task-10", "text": "" } },
+        { "agent_line_bytes": 16777216, "message": { "type": "result", "id": "nobody", "text": "" } },
+        { "agent": { "type": "result", "id": "task-11", "text": "still connected" } }
+      ],
+      "outcomes": { "task-10": "too_large", "task-11": "answered" }
+    },
+    {
+      "name": "a failure with the reason payload_too_large fails only its task",
+      "side": "node",
+      "concurrent": true,
+      "steps": [
+        { "agent": { "type": "ready", "protocol": 1, "max_tasks": 2 } },
+        { "node": { "type": "task", "id": "task-12", "instructions": "Do the task.", "text": "hello" } },
+        { "node": { "type": "task", "id": "task-13", "instructions": "Do the task.", "text": "hello" } },
+        { "agent": { "type": "failed", "id": "task-12", "reason": "payload_too_large" } },
+        { "agent": { "type": "result", "id": "task-13", "text": "still connected" } }
+      ],
+      "outcomes": { "task-12": "too_large", "task-13": "answered" }
+    },
+    {
+      "name": "an answer over the discard limit closes the connection",
+      "side": "node",
+      "steps": [
+        { "agent": { "type": "ready", "protocol": 1 } },
+        { "node": { "type": "task", "id": "task-14", "instructions": "Do the task.", "text": "hello" } },
+        { "agent_line_bytes": 16777217, "message": { "type": "result", "id": "task-14", "text": "" } },
+        { "closes": "node" }
+      ],
+      "outcomes": { "task-14": "lost" }
+    },
+    {
+      "name": "a task over the limit is refused, and the open task goes on",
+      "side": "agent",
+      "steps": [
+        { "agent": { "type": "ready", "protocol": 1 } },
+        { "node": { "type": "task", "id": "task-15", "instructions": "Do the task.", "text": "hello" } },
+        { "node_line_bytes": 4194305, "message": { "type": "task", "id": "task-16", "instructions": "Do the task.", "text": "" } },
+        { "agent": { "type": "failed", "id": "task-16", "reason": "payload_too_large" } },
+        { "node_line_bytes": 4194305, "message": { "type": "task", "id": "task-15", "instructions": "Do the task.", "text": "" } },
+        { "agent": { "type": "result", "id": "task-15", "text": "still connected" } }
+      ],
+      "outcomes": { "task-15": "answered" }
+    },
+    {
+      "name": "a task over the discard limit closes the connection",
+      "side": "agent",
+      "steps": [
+        { "agent": { "type": "ready", "protocol": 1 } },
+        { "node": { "type": "task", "id": "task-17", "instructions": "Do the task.", "text": "hello" } },
+        { "node_line_bytes": 16777217, "message": { "type": "task", "id": "task-18", "instructions": "Do the task.", "text": "" } },
+        { "closes": "agent" },
+        { "agent": { "type": "ready", "protocol": 1 } }
+      ],
+      "outcomes": { "task-17": "lost" }
     }
   ]
 }

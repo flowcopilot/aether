@@ -2,8 +2,11 @@
   "protocol": 1,
   "socket_file": "agent.sock",
   "max_line_bytes": 4194304,
+  "max_discarded_line_bytes": 16777216,
+  "line_head_bytes": 1024,
   "reconnect_seconds": 2,
   "default_max_tasks": 1,
+  "failed_reasons": ["payload_too_large"],
   "messages": {
     "node_to_agent": {
       "task": ["id", "instructions", "text"],
@@ -17,7 +20,8 @@
       "cancelled": ["id"]
     },
     "optional_fields": {
-      "ready": ["max_tasks"]
+      "ready": ["max_tasks", "max_line_bytes"],
+      "failed": ["reason"]
     }
   },
   "data_dir": {

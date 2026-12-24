@@ -2,7 +2,17 @@
 // message to onMessage, and connects again when the connection closes.
 import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
-import { MAX_LINE, MAX_TASKS, PROTOCOL, RECONNECT_MS, encode, parseNodeLine } from "./protocol.ts";
+import {
+  MAX_DISCARDED_LINE,
+  MAX_LINE,
+  MAX_TASKS,
+  PAYLOAD_TOO_LARGE,
+  PROTOCOL,
+  RECONNECT_MS,
+  encode,
+  oversizedTaskId,
+  parseNodeLine,
+} from "./protocol.ts";
 import type { AgentMessage, NodeMessage } from "./protocol.ts";
 
 export interface NodeSocketOptions {
@@ -45,7 +55,7 @@ export class NodeSocket {
       if (message.type !== "result") {
         return false;
       }
-      const failure = encode({ type: "failed", id: message.id });
+      const failure = encode({ type: "failed", id: message.id, reason: PAYLOAD_TOO_LARGE });
       if (Buffer.byteLength(failure) > MAX_LINE) {
         return false;
       }
@@ -60,6 +70,8 @@ export class NodeSocket {
     return new Promise((resolve) => {
       const socket = net.createConnection(this.#path);
       let buffer = Buffer.alloc(0);
+      // The line over MAX_LINE that is being dropped.
+      let dropped: { id: string; size: number } | undefined;
       const stop = () => socket.destroy();
       signal.addEventListener("abort", stop, { once: true });
       if (signal.aborted) {
@@ -67,23 +79,47 @@ export class NodeSocket {
       }
 
       socket.on("connect", () => {
-        socket.write(encode({ type: "ready", protocol: PROTOCOL, max_tasks: MAX_TASKS }));
+        socket.write(
+          encode({ type: "ready", protocol: PROTOCOL, max_tasks: MAX_TASKS, max_line_bytes: MAX_LINE }),
+        );
         this.#socket = socket;
         this.#onStatus(true);
       });
       socket.on("data", (chunk: Buffer) => {
         buffer = Buffer.concat([buffer, chunk]);
-        let end = buffer.indexOf(0x0a);
-        while (end !== -1 && end < MAX_LINE) {
-          const message = parseNodeLine(buffer.subarray(0, end).toString("utf8"));
-          buffer = buffer.subarray(end + 1);
-          if (message !== undefined) {
-            this.#onMessage(message);
+        while (buffer.length > 0) {
+          const end = buffer.indexOf(0x0a);
+          if (dropped === undefined) {
+            if (end !== -1 && end < MAX_LINE) {
+              const message = parseNodeLine(buffer.subarray(0, end).toString("utf8"));
+              buffer = buffer.subarray(end + 1);
+              if (message !== undefined) {
+                this.#onMessage(message);
+              }
+              continue;
+            }
+            if (end === -1 && buffer.length < MAX_LINE) {
+              return;
+            }
+            const id = oversizedTaskId(buffer);
+            if (id === undefined) {
+              socket.destroy();
+              return;
+            }
+            dropped = { id, size: 0 };
           }
-          end = buffer.indexOf(0x0a);
-        }
-        if (end >= MAX_LINE || (end === -1 && buffer.length >= MAX_LINE)) {
-          socket.destroy();
+          const length = end === -1 ? buffer.length : end + 1;
+          dropped.size += length;
+          buffer = buffer.subarray(length);
+          if (dropped.size > MAX_DISCARDED_LINE) {
+            socket.destroy();
+            return;
+          }
+          if (end !== -1) {
+            const { id } = dropped;
+            dropped = undefined;
+            this.#onMessage({ type: "too_large", id });
+          }
         }
       });
       // An error is always followed by close, so the cleanup runs there.

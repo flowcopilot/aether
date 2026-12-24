@@ -41,6 +41,10 @@ export class Mailbox {
       return;
     }
     if (this.pending.has(message.id) || (this.active?.id === message.id && !this.active.stopped)) return;
+    if (message.type === 'too_large') {
+      this.send({ type: 'failed', id: message.id, reason: 'payload_too_large' });
+      return;
+    }
     if (!this.connected || this.pending.size >= this.capacity) {
       this.send({ type: 'failed', id: message.id });
       return;

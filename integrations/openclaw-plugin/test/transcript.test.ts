@@ -2,10 +2,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { NodeSocket } from "../src/node-socket.ts";
-import { MAX_TASKS, parseNodeLine } from "../src/protocol.ts";
+import { MAX_DISCARDED_LINE, MAX_LINE, MAX_TASKS, parseNodeLine } from "../src/protocol.ts";
 import { TaskRunner } from "../src/task-runner.ts";
 import type { Dispatch } from "../src/task-runner.ts";
-import { FakeNode, noise, transcript, waitFor } from "./fake-node.ts";
+import { FakeNode, noise, padded, transcript, waitFor } from "./fake-node.ts";
 
 type Turn = { hooks: Parameters<Dispatch>[1]; signal: AbortSignal };
 
@@ -52,6 +52,7 @@ async function replay(steps: any[], outcomes: Record<string, string>): Promise<v
             type: message.type,
             protocol: message.protocol,
             max_tasks: MAX_TASKS,
+            max_line_bytes: MAX_LINE,
           });
           continue;
         }
@@ -76,7 +77,9 @@ async function replay(steps: any[], outcomes: Record<string, string>): Promise<v
         // A valid message for no open task still reaches onMessage.
         sent += parseNodeLine(step.node_line) === undefined ? 0 : 1;
       } else if (step.node_line_bytes !== undefined) {
-        fake.write(noise(step.node_line_bytes));
+        const { message, node_line_bytes: size } = step;
+        fake.write(message === undefined ? noise(size) : padded(message, size));
+        sent += message !== undefined && size <= MAX_DISCARDED_LINE ? 1 : 0;
       } else if (step.closes === "node") {
         fake.close();
       } else if (step.closes === "agent") {
@@ -99,6 +102,6 @@ async function replay(steps: any[], outcomes: Record<string, string>): Promise<v
   }
 }
 
-for (const testCase of transcript.cases) {
+for (const testCase of transcript.cases.filter((testCase: any) => testCase.side !== "node")) {
   test(testCase.name, () => replay(testCase.steps, testCase.outcomes));
 }

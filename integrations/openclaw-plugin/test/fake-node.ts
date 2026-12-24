@@ -25,6 +25,12 @@ export function noise(size: number): string {
   return prefix + "x".repeat(size - prefix.length - 3) + '"}\n';
 }
 
+// `message` with its `text` padded to a line of exactly `size` bytes.
+export function padded(message: Record<string, unknown>, size: number): string {
+  const empty = JSON.stringify({ ...message, text: "" }).length + 1;
+  return JSON.stringify({ ...message, text: "x".repeat(size - empty) }) + "\n";
+}
+
 export class FakeNode {
   readonly path = path.join(os.tmpdir(), `ae-${process.pid}-${Math.random().toString(36).slice(2, 8)}.sock`);
   readonly #server = net.createServer();

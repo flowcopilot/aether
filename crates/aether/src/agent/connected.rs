@@ -22,7 +22,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer as _, Serialize,
+    de::{IgnoredAny, MapAccess, Visitor},
+};
 
 use super::{EarlyCancels, json_line, write_json_line, write_json_line_to};
 use crate::execution::{
@@ -32,6 +35,16 @@ use crate::execution::{
 const PROTOCOL: u64 = 1;
 
 const MAX_LINE: u64 = 4 * 1024 * 1024;
+
+/// The node reads and drops a line over `MAX_LINE` up to this size, so that
+/// it can fail one task and keep the connection. A longer line closes it.
+const MAX_DISCARDED_LINE: u64 = 16 * 1024 * 1024;
+
+/// How much of a line over `MAX_LINE` is kept to find its task. It is also
+/// the smallest line limit that an agent can declare.
+const LINE_HEAD: usize = 1024;
+
+const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(25);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -105,6 +118,8 @@ struct Connection {
     generation: u64,
     /// The most open tasks that the agent said it takes at once.
     max_tasks: usize,
+    /// The longest line that the node sends to the agent.
+    max_line: u64,
     stream: UnixStream,
     writer: Writer,
     pending: Pending,
@@ -115,6 +130,7 @@ enum Reply {
     Progress,
     Result(String),
     Failed,
+    TooLarge,
     Cancelled,
 }
 
@@ -136,6 +152,10 @@ enum AgentMessage {
         /// node would skip it and wait for a `ready` that never comes.
         #[serde(default)]
         max_tasks: Option<serde_json::Value>,
+        /// The longest line that the agent reads. Any JSON value, as for
+        /// `max_tasks`.
+        #[serde(default)]
+        max_line_bytes: Option<serde_json::Value>,
     },
     Progress {
         id: String,
@@ -146,6 +166,9 @@ enum AgentMessage {
     },
     Failed {
         id: String,
+        /// Any JSON value: an unknown reason is a failure without one.
+        #[serde(default)]
+        reason: Option<serde_json::Value>,
     },
     Cancelled {
         id: String,
@@ -239,14 +262,18 @@ impl ConnectedAgent {
         Ok(agent)
     }
 
-    fn connection(&self) -> Result<(Writer, Pending), ExecutionError> {
+    fn connection(&self) -> Result<(Writer, Pending, u64), ExecutionError> {
         self.shared
             .connection
             .lock()
             .map_err(|_| ExecutionError::Unavailable)?
             .as_ref()
             .map(|connection| {
-                (Arc::clone(&connection.writer), Arc::clone(&connection.pending))
+                (
+                    Arc::clone(&connection.writer),
+                    Arc::clone(&connection.pending),
+                    connection.max_line,
+                )
             })
             .ok_or(ExecutionError::Unavailable)
     }
@@ -304,14 +331,17 @@ impl Shared {
             return;
         }
         let mut reader = BufReader::new(stream);
-        let max_tasks = match read_ready(&mut reader) {
-            Some(AgentMessage::Ready { protocol: PROTOCOL, max_tasks }) => max_tasks
-                .as_ref()
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|tasks| usize::try_from(tasks).ok())
-                .map_or(DEFAULT_MAX_TASKS, |tasks| tasks.max(1)),
-            _ => return,
+        let Some(AgentMessage::Ready { protocol: PROTOCOL, max_tasks, max_line_bytes }) =
+            read_ready(&mut reader)
+        else {
+            return;
         };
+        let max_tasks = max_tasks
+            .as_ref()
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|tasks| usize::try_from(tasks).ok())
+            .map_or(DEFAULT_MAX_TASKS, |tasks| tasks.max(1));
+        let max_line = declared_line_limit(max_line_bytes.as_ref());
         if reader.get_ref().set_read_timeout(None).is_err() {
             return;
         }
@@ -334,6 +364,7 @@ impl Shared {
         let replaced = connection.replace(Connection {
             generation,
             max_tasks,
+            max_line,
             stream: control,
             writer: Arc::new(Mutex::new(writer)),
             pending: Arc::clone(&pending),
@@ -362,13 +393,21 @@ impl Shared {
             drop(writer);
             let _ = replaced.stream.shutdown(Shutdown::Both);
         }
-        while let Some(message) = read_message(&mut reader) {
-            let (id, reply) = match message {
-                AgentMessage::Ready { .. } => continue,
-                AgentMessage::Progress { id } => (id, Reply::Progress),
-                AgentMessage::Result { id, text } => (id, Reply::Result(text)),
-                AgentMessage::Failed { id } => (id, Reply::Failed),
-                AgentMessage::Cancelled { id } => (id, Reply::Cancelled),
+        while let Some(incoming) = read_message(&mut reader) {
+            let (id, reply) = match incoming {
+                Incoming::TooLarge { id } => (id, Reply::TooLarge),
+                Incoming::Message(message) => match message {
+                    AgentMessage::Ready { .. } => continue,
+                    AgentMessage::Progress { id } => (id, Reply::Progress),
+                    AgentMessage::Result { id, text } => (id, Reply::Result(text)),
+                    AgentMessage::Failed { id, reason: Some(reason) }
+                        if reason == PAYLOAD_TOO_LARGE =>
+                    {
+                        (id, Reply::TooLarge)
+                    }
+                    AgentMessage::Failed { id, .. } => (id, Reply::Failed),
+                    AgentMessage::Cancelled { id } => (id, Reply::Cancelled),
+                },
             };
             if let Ok(turns) = pending.lock()
                 && let Some(sender) = turns.open.get(&id)
@@ -393,14 +432,22 @@ impl Shared {
     }
 }
 
+/// The longest line that the node sends to an agent whose `ready` declares
+/// `declared`. A value that is not a whole number declares nothing.
+fn declared_line_limit(declared: Option<&serde_json::Value>) -> u64 {
+    declared.and_then(serde_json::Value::as_u64).map_or(MAX_LINE, |bytes| {
+        bytes.clamp(u64::try_from(LINE_HEAD).unwrap_or(MAX_LINE), MAX_LINE)
+    })
+}
+
 fn write_task_line(
     stream: &mut UnixStream,
     message: &NodeMessage<'_>,
+    max_line: u64,
 ) -> Result<(), ExecutionError> {
     let line = json_line(message)?;
-    let len = u64::try_from(line.len()).map_err(|_| ExecutionError::Limits)?;
-    if len > MAX_LINE {
-        return Err(ExecutionError::Limits);
+    if !u64::try_from(line.len()).is_ok_and(|len| len <= max_line) {
+        return Err(ExecutionError::PayloadTooLarge);
     }
     let started = Instant::now();
     let mut remaining = line.as_slice();
@@ -434,10 +481,77 @@ fn write_task_line(
         .map_err(|_| ExecutionError::Unavailable)
 }
 
-fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
-    let mut line = Vec::new();
-    let read = reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut line).ok()?;
-    (read != 0 && line.last() == Some(&b'\n')).then_some(line)
+/// What one line of the agent says after `ready`.
+enum Incoming {
+    Message(AgentMessage),
+    /// The line of this task's answer was over `MAX_LINE` and is dropped.
+    TooLarge {
+        id: String,
+    },
+}
+
+/// The first fields of an object, as far as its text goes.
+#[derive(Default)]
+struct LineHead {
+    kind: Option<String>,
+    id: Option<String>,
+}
+
+impl<'de> Visitor<'de> for &mut LineHead {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a message")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "type" => self.kind = Some(map.next_value()?),
+                "id" => self.id = Some(map.next_value()?),
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The task of a `result` line, from the start of the line. An agent that
+/// sorts its keys writes `type` after the text, so a missing type passes:
+/// only a `result` has a text.
+fn result_id(line: &[u8]) -> Option<String> {
+    let mut head = LineHead::default();
+    // The text is cut, so this ends in an error after the fields it read.
+    let _ = serde_json::Deserializer::from_slice(line.get(..LINE_HEAD).unwrap_or(line))
+        .deserialize_map(&mut head);
+    head.id.filter(|_| head.kind.as_deref().is_none_or(|kind| kind == "result"))
+}
+
+/// Reads up to the end of a line of which `read` bytes are read, and keeps
+/// nothing. `None`: the connection ended or the line is too long to drop.
+fn discard_line(reader: &mut impl BufRead, mut read: u64) -> Option<()> {
+    loop {
+        let buffer = match reader.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if buffer.is_empty() {
+            return None;
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let length = newline.map_or(buffer.len(), |index| index.saturating_add(1));
+        reader.consume(length);
+        read = read.saturating_add(u64::try_from(length).ok()?);
+        if read > MAX_DISCARDED_LINE {
+            return None;
+        }
+        if newline.is_some() {
+            return Some(());
+        }
+    }
 }
 
 fn read_ready(reader: &mut BufReader<UnixStream>) -> Option<AgentMessage> {
@@ -469,11 +583,24 @@ fn read_ready(reader: &mut BufReader<UnixStream>) -> Option<AgentMessage> {
     None
 }
 
-fn read_message(reader: &mut impl BufRead) -> Option<AgentMessage> {
+fn read_message(reader: &mut impl BufRead) -> Option<Incoming> {
     loop {
-        if let Ok(message) = serde_json::from_slice(&read_line(reader)?) {
-            return Some(message);
+        let mut line = Vec::new();
+        let read = reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut line).ok()?;
+        if line.last() == Some(&b'\n') {
+            if let Ok(message) = serde_json::from_slice(&line) {
+                return Some(Incoming::Message(message));
+            }
+            continue;
         }
+        let read = u64::try_from(read).ok()?;
+        if read < MAX_LINE {
+            return None;
+        }
+        let id = result_id(&line)?;
+        drop(line);
+        discard_line(reader, read)?;
+        return Some(Incoming::TooLarge { id });
     }
 }
 
@@ -491,7 +618,7 @@ impl ConnectedAgent {
             if cancels.take(&ctx.task_id) {
                 return Err(ExecutionError::Cancelled);
             }
-            let (writer, pending) = self.connection()?;
+            let (writer, pending, max_line) = self.connection()?;
             let (sender, receiver) = mpsc::channel();
             let sent = {
                 // Reserve the writer before exposing the turn, so a cancel
@@ -516,8 +643,9 @@ impl ConnectedAgent {
                         instructions: agent_instructions(&ctx.skill),
                         text: &ctx.text,
                     },
+                    max_line,
                 );
-                if sent.is_err() && sent != Err(ExecutionError::Limits) {
+                if sent.is_err() && sent != Err(ExecutionError::PayloadTooLarge) {
                     let _ = stream.shutdown(Shutdown::Both);
                 }
                 sent
@@ -538,6 +666,7 @@ impl ConnectedAgent {
                         return Ok(text);
                     }
                     Ok(Reply::Failed) => return Err(ExecutionError::Unavailable),
+                    Ok(Reply::TooLarge) => return Err(ExecutionError::PayloadTooLarge),
                     Ok(Reply::Cancelled) => return Err(ExecutionError::Cancelled),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         return Err(ExecutionError::Timeout);
@@ -550,6 +679,12 @@ impl ConnectedAgent {
         })();
         if let Ok(mut turns) = pending.lock() {
             turns.open.remove(&ctx.task_id);
+        }
+        if result == Err(ExecutionError::PayloadTooLarge) {
+            eprintln!(
+                "aether: task {} failed: {PAYLOAD_TOO_LARGE} on the agent socket",
+                ctx.task_id
+            );
         }
         if result == Err(ExecutionError::Timeout) {
             write_json_line(&writer, &NodeMessage::Cancel { id: &ctx.task_id })?;
@@ -573,7 +708,7 @@ impl Agent for ConnectedAgent {
 
     fn cancel(&self, task_id: &str) {
         let Ok(mut cancels) = self.shared.cancels.lock() else { return };
-        if let Ok((writer, pending)) = self.connection()
+        if let Ok((writer, pending, _)) = self.connection()
             && pending.lock().is_ok_and(|turns| turns.open.contains_key(task_id))
         {
             drop(cancels);
@@ -700,6 +835,19 @@ mod tests {
         line
     }
 
+    /// `message` with its `text` padded to a line of `bytes` bytes.
+    fn padded(message: &Value, bytes: u64) -> Vec<u8> {
+        let mut message = message.clone();
+        message["text"] = json!("");
+        let empty = message.to_string().len().saturating_add(1);
+        let filler = usize::try_from(bytes)
+            .expect("size fits")
+            .checked_sub(empty)
+            .expect("fits");
+        message["text"] = json!("x".repeat(filler));
+        format!("{message}\n").into_bytes()
+    }
+
     fn text_of<'a>(message: &'a Value, field: &str) -> &'a str {
         message[field].as_str().expect("the field is a string")
     }
@@ -761,7 +909,10 @@ mod tests {
                     .expect("a connection")
                     .write_json_line(line.as_str().expect("a line"));
             } else if let Some(bytes) = step.get("agent_line_bytes") {
-                let line = noise(bytes.as_u64().expect("a size"));
+                let bytes = bytes.as_u64().expect("a size");
+                let line = step
+                    .get("message")
+                    .map_or_else(|| noise(bytes), |message| padded(message, bytes));
                 let _ = peer.as_mut().expect("a connection").stream.write_all(&line);
             } else if step["closes"] == "node" {
                 assert!(peer.take().expect("a connection").closed(), "{name}");
@@ -781,6 +932,7 @@ mod tests {
                 Some("answered") => Ok(answers.get(id).cloned().expect("an answer")),
                 Some("cancelled") => Err(ExecutionError::Cancelled),
                 Some("failed" | "lost") => Err(ExecutionError::Unavailable),
+                Some("too_large") => Err(ExecutionError::PayloadTooLarge),
                 other => panic!("unknown outcome {other:?}"),
             };
             let turn = turns.remove(id).expect("a turn");
@@ -791,7 +943,9 @@ mod tests {
     #[test]
     fn the_node_replays_the_protocol_transcript() {
         for case in json_file(TRANSCRIPT)["cases"].as_array().expect("cases") {
-            replay(case);
+            if case["side"] != "agent" {
+                replay(case);
+            }
         }
     }
 
@@ -801,6 +955,9 @@ mod tests {
         assert_eq!(contract["protocol"], PROTOCOL);
         assert_eq!(contract["socket_file"], crate::data_dir::AGENT_SOCKET);
         assert_eq!(contract["max_line_bytes"], MAX_LINE);
+        assert_eq!(contract["max_discarded_line_bytes"], super::MAX_DISCARDED_LINE);
+        assert_eq!(contract["line_head_bytes"], super::LINE_HEAD);
+        assert_eq!(contract["failed_reasons"], json!([super::PAYLOAD_TOO_LARGE]));
 
         let fields = |message: Value| -> Vec<String> {
             let mut keys: Vec<String> = message
@@ -851,12 +1008,16 @@ mod tests {
         assert_eq!(contract["default_max_tasks"], super::DEFAULT_MAX_TASKS);
         assert_eq!(
             contract["messages"]["optional_fields"]["ready"],
-            json!(["max_tasks"])
+            json!(["max_tasks", "max_line_bytes"])
+        );
+        assert_eq!(
+            contract["messages"]["optional_fields"]["failed"],
+            json!(["reason"])
         );
         let ready = json!({"type": "ready", "protocol": PROTOCOL, "max_tasks": 3});
         assert!(matches!(
             serde_json::from_value::<AgentMessage>(ready),
-            Ok(AgentMessage::Ready { protocol: PROTOCOL, max_tasks: Some(tasks) })
+            Ok(AgentMessage::Ready { protocol: PROTOCOL, max_tasks: Some(tasks), .. })
                 if tasks == json!(3)
         ));
     }
@@ -881,6 +1042,63 @@ mod tests {
             let _peer = Peer::attach(&agent, &path, &ready);
             assert_eq!(agent.capacity(), capacity, "{ready}");
         }
+    }
+
+    #[test]
+    fn a_task_over_the_declared_line_limit_fails_alone() {
+        let directory = tempfile::tempdir().expect("directory must create");
+        let path = crate::data_dir::DataDir::new(directory.path()).agent_socket();
+        let mut agent = ConnectedAgent::listen(&path).expect("listen");
+        let mut peer = Peer::attach(
+            &agent,
+            &path,
+            &json!({"type": "ready", "protocol": 1, "max_line_bytes": 2048}),
+        );
+        let deadline =
+            Instant::now().checked_add(Duration::from_secs(5)).expect("deadline");
+        assert_eq!(
+            agent.start_turn(&turn_ctx("task-1", &"x".repeat(2048), deadline)),
+            Err(ExecutionError::PayloadTooLarge)
+        );
+        let turn = std::thread::spawn(move || {
+            agent.start_turn(&turn_ctx("task-2", "hello", deadline))
+        });
+        // The large task was never sent, and the connection is still open.
+        assert_eq!(peer.read()["id"], "task-2");
+        peer.write(&json!({"type": "result", "id": "task-2", "text": "answer"}));
+        assert_eq!(turn.join().expect("turn joins"), Ok("answer".to_owned()));
+    }
+
+    #[test]
+    fn a_declared_line_limit_stays_between_the_floor_and_the_node_limit() {
+        for (declared, limit) in [
+            (json!(2048), 2048),
+            (json!(0), 1024),
+            (json!(u64::MAX), MAX_LINE),
+            (json!(-1), MAX_LINE),
+            (json!("2048"), MAX_LINE),
+        ] {
+            assert_eq!(
+                super::declared_line_limit(Some(&declared)),
+                limit,
+                "{declared}"
+            );
+        }
+        assert_eq!(super::declared_line_limit(None), MAX_LINE);
+    }
+
+    #[test]
+    fn a_large_line_names_its_task_only_in_its_head() {
+        let pad = "x".repeat(super::LINE_HEAD);
+        let id = |line: String| super::result_id(line.as_bytes());
+        assert_eq!(
+            id(format!(r#"{{"id":"a\"b","type":"result","text":"{pad}"#)),
+            Some("a\"b".to_owned())
+        );
+        assert_eq!(id(format!(r#"{{"id":"t","text":"{pad}"#)), Some("t".to_owned()));
+        assert_eq!(id(format!(r#"{{"type":"result","text":"{pad}","id":"t"}}"#)), None);
+        assert_eq!(id(format!(r#"{{"type":"result","id":"{pad}"#)), None);
+        assert_eq!(id(format!(r#"{{"type":"progress","id":"t","text":"{pad}"#)), None);
     }
 
     #[test]
@@ -1104,7 +1322,7 @@ mod tests {
         let peer =
             Peer::attach(&agent, &path, &json!({"type": "ready", "protocol": 1}));
         // What a turn holds between `connection()` and its insert.
-        let (_, taken) = agent.connection().expect("a connection");
+        let (_, taken, _) = agent.connection().expect("a connection");
         // The agent closes only its sending side: it still reads.
         peer.stream.shutdown(std::net::Shutdown::Write).expect("half close");
         let deadline =
@@ -1122,7 +1340,7 @@ mod tests {
         let agent = ConnectedAgent::listen(&path).expect("listen");
         let ready = json!({"type": "ready", "protocol": 1});
         let _first = Peer::attach(&agent, &path, &ready);
-        let (_, taken) = agent.connection().expect("a connection");
+        let (_, taken, _) = agent.connection().expect("a connection");
         let _second = Peer::attach(&agent, &path, &ready);
         // `attach` returns when the new connection is in place; the old
         // one was closed for turns before that.

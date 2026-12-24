@@ -40,7 +40,7 @@ from aether_plugin_core import mcp_client, node, tools  # noqa: E402
 CONTRACT = json.loads((PROTOCOL / "contract.json").read_text())
 
 # The `ready` that the plugin sends: the protocol and how many tasks it takes.
-READY = {"type": "ready", "protocol": 1, "max_tasks": node.MAX_TASKS}
+READY = {"type": "ready", "protocol": 1, "max_tasks": node.MAX_TASKS, "max_line_bytes": node.MAX_LINE}
 TRANSCRIPT = json.loads((PROTOCOL / "transcript.json").read_text())
 
 
@@ -56,6 +56,9 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(node.PROTOCOL, CONTRACT["protocol"])
         self.assertEqual(node.SOCKET_FILE, CONTRACT["socket_file"])
         self.assertEqual(node.MAX_LINE, CONTRACT["max_line_bytes"])
+        self.assertEqual(node.MAX_DISCARDED_LINE, CONTRACT["max_discarded_line_bytes"])
+        self.assertEqual(node.LINE_HEAD, CONTRACT["line_head_bytes"])
+        self.assertEqual([node.PAYLOAD_TOO_LARGE], CONTRACT["failed_reasons"])
         self.assertEqual(node.RECONNECT_SECONDS, CONTRACT["reconnect_seconds"])
         # The plugin takes more than the default of one task at once, and says so.
         self.assertGreater(node.MAX_TASKS, CONTRACT["default_max_tasks"])
@@ -75,6 +78,12 @@ class ContractTest(unittest.TestCase):
 def _noise(size: int) -> bytes:
     prefix = b'{"type":"noise","pad":"'
     return prefix + b"x" * (size - len(prefix) - 3) + b'"}\n'
+
+
+def _padded(message: dict, size: int) -> bytes:
+    """``message`` with its ``text`` padded to a line of ``size`` bytes."""
+    empty = len(json.dumps({**message, "text": ""})) + 1
+    return json.dumps({**message, "text": "x" * (size - empty)}).encode() + b"\n"
 
 
 class FakeNode:
@@ -149,6 +158,8 @@ class TranscriptTest(unittest.TestCase):
 
     def test_the_agent_replays_the_protocol_transcript(self) -> None:
         for case in TRANSCRIPT["cases"]:
+            if case.get("side") == "node":
+                continue
             with self.subTest(case["name"]):
                 self._replay(case)
 
@@ -182,7 +193,8 @@ class TranscriptTest(unittest.TestCase):
                     continue
                 # The host answers only after the plugin has read every node line.
                 _wait(lambda: len(received) == sent, "the plugin must read the node's lines")
-                chat = host.chats[message["id"]]
+                # The plugin itself refuses a task that is too large: it has no turn.
+                chat = host.chats.get(message["id"], "")
                 if message["type"] == "progress":
                     tasks.progress(chat)
                 elif message["type"] == "result":
@@ -200,7 +212,9 @@ class TranscriptTest(unittest.TestCase):
                 # A valid message for no open task still reaches on_message.
                 sent += node.parse_node_line(line) is not None
             elif "node_line_bytes" in step:
-                fake.write(_noise(step["node_line_bytes"]))
+                size, message = step["node_line_bytes"], step.get("message")
+                fake.write(_padded(message, size) if message else _noise(size))
+                sent += message is not None and size <= node.MAX_DISCARDED_LINE
             elif step.get("closes") == "node":
                 fake.close()
             elif step.get("closes") == "agent":
@@ -261,7 +275,7 @@ class NodeLinkTest(unittest.TestCase):
         self.assertEqual(fake.read(), READY)
         self.assertTrue(runner.is_alive())
         self.assertFalse(link.send({"type": "result", "id": "too-large", "text": "é" * (node.MAX_LINE // 2)}))
-        self.assertEqual(fake.read(), {"type": "failed", "id": "too-large"})
+        self.assertEqual(fake.read(), {"type": "failed", "id": "too-large", "reason": "payload_too_large"})
         self.assertTrue(link.send({"type": "result", "id": "other", "text": "valid answer"}))
         self.assertEqual(fake.read(), {"type": "result", "id": "other", "text": "valid answer"})
 
