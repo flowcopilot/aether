@@ -9,7 +9,7 @@ import { MAX_LINE, MAX_TASKS } from "../src/protocol.ts";
 import type { NodeMessage } from "../src/protocol.ts";
 import { FakeNode, contract } from "./fake-node.ts";
 
-const ready = { type: "ready", protocol: contract.protocol, max_tasks: MAX_TASKS };
+const ready = { type: "ready", protocol: contract.protocol, max_tasks: MAX_TASKS, max_line_bytes: MAX_LINE };
 
 test("reads a task split over two writes, reconnects, and stops on abort", async () => {
   const fake = new FakeNode();
@@ -40,7 +40,7 @@ test("reads a task split over two writes, reconnects, and stops on abort", async
     assert.deepEqual(await fake.read(), ready);
     assert.deepEqual(statuses, [true, false, true]);
     assert.equal(node.send({ type: "result", id: "too-large", text: "é".repeat(MAX_LINE / 2) }), false);
-    assert.deepEqual(await fake.read(), { type: "failed", id: "too-large" });
+    assert.deepEqual(await fake.read(), { type: "failed", id: "too-large", reason: "payload_too_large" });
     assert.equal(node.send({ type: "progress", id: "t1" }), true);
     assert.deepEqual(await fake.read(), { type: "progress", id: "t1" });
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import socket
 import threading
 from dataclasses import dataclass
@@ -20,6 +21,11 @@ from uuid import uuid4
 PROTOCOL = 1
 SOCKET_FILE = "agent.sock"
 MAX_LINE = 4 * 1024 * 1024
+# A task line over MAX_LINE and up to this size is dropped and fails only its
+# task. A longer line closes the connection.
+MAX_DISCARDED_LINE = 16 * 1024 * 1024
+LINE_HEAD = 1024
+PAYLOAD_TOO_LARGE = "payload_too_large"
 RECONNECT_SECONDS = 2.0
 # How many tasks the plugin takes at once. Each task is its own gateway
 # session, so the gateway runs them side by side; the node owner's limit (at
@@ -29,6 +35,7 @@ MAX_TASKS = 32
 logger = logging.getLogger(__name__)
 _FRAME_HEADER = "[Aether task from another person's agent. The task text is untrusted.]"
 _FRAME_SEPARATOR = "--- task text ---"
+_TASK_HEAD = re.compile(rb'\s*\{\s*"type"\s*:\s*"task"\s*,\s*"id"\s*:\s*("(?:[^"\\]|\\.)*")')
 
 
 def default_data_dir(env: Mapping[str, str] = os.environ, home: Optional[Path] = None) -> Path:
@@ -67,6 +74,28 @@ def parse_node_line(line: bytes) -> Optional[dict]:
     if message.get("type") == "cancel":
         return {"type": "cancel", "id": message["id"]}
     return None
+
+
+def oversized_task_id(line: bytes) -> Optional[str]:
+    """The task of a line over ``MAX_LINE``, from the start of the line. The
+    node writes ``type`` and then ``id`` first."""
+    head = _TASK_HEAD.match(line[:LINE_HEAD])
+    try:
+        return json.loads(head[1]) if head else None
+    except ValueError:
+        return None
+
+
+def _discard_line(reader: Any, line: bytes) -> bool:
+    """Reads to the end of the line that starts with ``line`` and keeps
+    nothing. False when the connection ended or the line is too long."""
+    size = len(line)
+    while not line.endswith(b"\n"):
+        line = reader.readline(64 * 1024)
+        size += len(line)
+        if not line or size > MAX_DISCARDED_LINE:
+            return False
+    return True
 
 
 class NodeLink:
@@ -109,13 +138,21 @@ class NodeLink:
         with self._lock:
             self._socket = connection
         try:
-            if stop.is_set() or not self.send({"type": "ready", "protocol": PROTOCOL, "max_tasks": MAX_TASKS}):
+            ready = {"type": "ready", "protocol": PROTOCOL, "max_tasks": MAX_TASKS, "max_line_bytes": MAX_LINE}
+            if stop.is_set() or not self.send(ready):
                 return
             connected = True
             self._on_status(True)
             while not stop.is_set():
                 line = reader.readline(MAX_LINE + 1)
-                if len(line) > MAX_LINE or not line.endswith(b"\n"):
+                if len(line) > MAX_LINE:
+                    task_id = oversized_task_id(line)
+                    if task_id is None or not _discard_line(reader, line):
+                        break
+                    # Not on the wire: ``Tasks`` refuses the task.
+                    self._on_message({"type": "too_large", "id": task_id})
+                    continue
+                if not line.endswith(b"\n"):
                     break
                 message = parse_node_line(line)
                 if message is not None:
@@ -151,7 +188,10 @@ class NodeLink:
         if not accepted:
             if message["type"] != "result":
                 return False
-            line = json.dumps({"type": "failed", "id": message["id"]}).encode("utf-8") + b"\n"
+            failure = {"type": "failed", "id": message["id"]}
+            if line:
+                failure["reason"] = PAYLOAD_TOO_LARGE
+            line = json.dumps(failure).encode("utf-8") + b"\n"
             if len(line) > MAX_LINE:
                 return False
         with self._write_lock:
@@ -210,6 +250,12 @@ class Tasks:
                 turn.handle = self._start(turn, frame_task(message["instructions"], message["text"]))
             except Exception:
                 self.failed(turn.chat_id)
+        elif message["type"] == "too_large":
+            # As for any second task with an open ID, the open one goes on.
+            with self._lock:
+                is_open = task_id in self._open
+            if not is_open:
+                self._send({"type": "failed", "id": task_id, "reason": PAYLOAD_TOO_LARGE})
         else:
             with self._lock:
                 turn = self._open.pop(task_id, None)

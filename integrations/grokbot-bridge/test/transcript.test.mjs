@@ -13,7 +13,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Mailbox } from '../src/mailbox.mjs';
-import { NodeLink, frameTask, parseNodeMessage } from '../src/node-link.mjs';
+import { NodeLink, contract, frameTask, parseNodeMessage } from '../src/node-link.mjs';
 import { until } from './support.mjs';
 
 const transcript = JSON.parse(readFileSync(
@@ -23,6 +23,12 @@ const transcript = JSON.parse(readFileSync(
 function noise(size) {
   const prefix = '{"type":"noise","pad":"';
   return prefix + 'x'.repeat(size - prefix.length - 3) + '"}\n';
+}
+
+// `message` with its `text` padded to a line of exactly `size` bytes.
+function padded(message, size) {
+  const empty = JSON.stringify({ ...message, text: '' }).length + 1;
+  return JSON.stringify({ ...message, text: 'x'.repeat(size - empty) }) + '\n';
 }
 
 // The node end of the agent socket.
@@ -116,12 +122,14 @@ async function replay(t, steps, outcomes) {
         if (message.type === 'ready') {
           await fake.accept();
           // The bridge takes one task at a time and says so, as the transcript does not.
-          assert.deepEqual(await fake.read(), { type: message.type, protocol: message.protocol, max_tasks: 1 });
+          assert.deepEqual(await fake.read(), { type: message.type, protocol: message.protocol, max_tasks: 1,
+            max_line_bytes: contract.max_line_bytes });
           continue;
         }
         // The host answers only after the bridge has read every node line.
         await allRead();
-        const task = claimed(message.id);
+        // The bridge itself refuses a task that is too large: no Bot claims it.
+        const task = message.reason ? undefined : claimed(message.id);
         if (task && message.type === 'progress') {
           assert.equal(mailbox.progress(task.id, task.lease).status, 'running');
         } else if (task && message.type === 'result') {
@@ -139,7 +147,9 @@ async function replay(t, steps, outcomes) {
         // A valid message for no open task still reaches the mailbox.
         sent += parseNodeMessage(step.node_line) === undefined ? 0 : 1;
       } else if (step.node_line_bytes !== undefined) {
-        fake.write(noise(step.node_line_bytes));
+        const { message, node_line_bytes: size } = step;
+        fake.write(message ? padded(message, size) : noise(size));
+        sent += message && size <= contract.max_discarded_line_bytes ? 1 : 0;
       } else if (step.closes === 'node') {
         fake.close();
       } else if (step.closes === 'agent') {
@@ -169,6 +179,6 @@ async function replay(t, steps, outcomes) {
 }
 
 // A case with more than one open task needs an agent that takes more than one.
-for (const testCase of transcript.cases.filter(testCase => testCase.concurrent !== true)) {
+for (const testCase of transcript.cases.filter(testCase => testCase.concurrent !== true && testCase.side !== 'node')) {
   test(testCase.name, t => replay(t, testCase.steps, testCase.outcomes));
 }

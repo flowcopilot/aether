@@ -55,6 +55,8 @@ pub struct Task {
 pub enum ExecutionError {
     Path,
     Limits,
+    /// A task or an answer is larger than the agent's transport carries.
+    PayloadTooLarge,
     Unavailable,
     Protocol,
     Timeout,

@@ -1,7 +1,7 @@
 // The task lifecycle of protocol/agent-socket: maps one node task to one
 // OpenClaw dispatch. OpenClaw stays behind the injected Dispatch, so this file
 // has no OpenClaw import and can be tested.
-import { frameTask } from "./protocol.ts";
+import { PAYLOAD_TOO_LARGE, frameTask } from "./protocol.ts";
 import type { AgentMessage, NodeMessage } from "./protocol.ts";
 
 type DeliverKind = "tool" | "block" | "final";
@@ -34,6 +34,13 @@ export class TaskRunner {
       return;
     }
     const task = this.#open.get(message.id);
+    if (message.type === "too_large") {
+      // As for any second task with an open ID, the open one goes on.
+      if (task === undefined) {
+        this.#send({ type: "failed", id: message.id, reason: PAYLOAD_TOO_LARGE });
+      }
+      return;
+    }
     if (task !== undefined) {
       task.finish({ type: "cancelled", id: message.id });
       task.controller.abort();

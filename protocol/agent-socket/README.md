@@ -18,8 +18,23 @@ constants, and their tests compare the copies with `contract.json`.
   `$AETHER_DATA_DIR` (trimmed) when it is not blank, else
   `$HOME/.aether/host`.
 - Each message is one JSON object on one line that ends with `\n`. A line
-  has at most `max_line_bytes` bytes, the `\n` included. A longer line closes
-  the connection.
+  has at most `max_line_bytes` bytes, the `\n` included.
+- A sender does not send a longer line. The node fails a task that does not
+  fit and sends nothing. An agent whose answer does not fit sends `failed`
+  with the `reason` `payload_too_large`, or lets its model give a shorter
+  answer.
+- A receiver that gets a longer line drops it, and never holds more than about
+  `max_line_bytes` of it in memory.
+  When the line is a `task` or a `result`, and its `id` is in its first
+  `line_head_bytes` bytes, only that task fails: the node ends its
+  turn, and the agent answers `failed` with the `reason`
+  `payload_too_large`. The agent ignores the line when the task is already
+  open, and the node ignores it when the task is not open. The connection
+  stays open. The node always writes `type` and then `id` first, and
+  the agent finds the task by that order. An agent may use another order:
+  the node takes a line without a `type` in its first bytes as a `result`.
+- Any other line over `max_line_bytes`, a first line over it, and a line over
+  `max_discarded_line_bytes` close the connection.
 - A line that is blank, not a JSON object, of an unknown `type`, or without
   the fields of its type is skipped. The connection stays open.
 - The agent says `ready` with `protocol` first. The node closes a
@@ -39,6 +54,15 @@ constants, and their tests compare the copies with `contract.json`.
   or more runs those tasks side by side: each task is answered, cancelled
   and stopped by its own ID, and an answer or a cancel for one task never
   touches another.
+- `ready` may carry `max_line_bytes`, a whole number: the longest line that
+  the agent reads. The node sends no `task` over the smaller of this value
+  and its own `max_line_bytes`. A value under `line_head_bytes` counts as
+  `line_head_bytes`. Without it, or when it is not a whole number, the
+  contract's `max_line_bytes` applies. It does not change what the agent may
+  send.
+- `failed` may carry a `reason`, one of `failed_reasons`. The receiver treats
+  an unknown reason as a failure without one. The node writes the reason to
+  its log; the caller sees only that the task failed.
 - The node sends `task` and `cancel`. The agent sends `progress`, `result`,
   `failed` and `cancelled`. The node sends only the task text and its
   instructions: no keys, grants, endpoint IDs or caller names. The agent
@@ -79,10 +103,15 @@ tasks. A test replays the case with its own side under test and a fake peer.
   writes. The side under test never sends one, so its replay skips the step.
 - `{"agent_line_bytes": n}`, `{"node_line_bytes": n}`: as above, a line of
   exactly `n` bytes with the `\n`: `{"type":"noise","pad":"x…x"}`.
+- `"message"` on such a step: the line is this message instead, with its
+  `text` padded with `x` to `n` bytes.
+- `"side": "node"` or `"side": "agent"` on a case: only an implementation of
+  that side replays it, because the other side never sends such a line.
 - `{"closes": "node"}`, `{"closes": "agent"}`: that side closes the
   connection. The next `ready` is a new connection.
-- `outcomes`: for each task ID, `answered`, `failed`, `cancelled` or `lost`
-  (the connection closed first). For the agent side, `cancelled` and `lost`
+- `outcomes`: for each task ID, `answered`, `failed`, `cancelled`, `lost`
+  (the connection closed first) or `too_large` (failed with the reason
+  `payload_too_large`). For the agent side, `cancelled` and `lost`
   mean that the turn was stopped.
 - The node fills `instructions` from the task's skill. A node replay
   compares them with its own instructions for the general skill.
