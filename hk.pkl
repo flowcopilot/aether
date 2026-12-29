@@ -24,6 +24,14 @@ steps {
         check_list_files = "cargo fmt --all -- --check --files-with-diff"
         fix = "cargo fmt --all"
     }
+    // The formatter reads rules from the dependencies: run `mix deps.get` in
+    // server/ one time before the first commit.
+    ["mix-format"] {
+        dir = "server"
+        glob = List("**/*.ex", "**/*.exs")
+        check = "mix format --check-formatted {{files}}"
+        fix = "mix format {{files}}"
+    }
 
     // Tier 4: whitespace in every file, after the formatters.
     ["hygiene"] = new Group {
@@ -54,6 +62,11 @@ hooks {
             ["cargo-clippy"] = (Builtins.cargo_clippy) {
                 check = "cargo clippy --workspace --all-targets --quiet -- -D warnings"
                 fix = null
+            }
+            // Runs only when the push changes the hub or its contract.
+            ["server-precommit"] {
+                glob = List("server/**", "protocol/hub/**", "features/hub/**")
+                check = "mise run server-precommit"
             }
         }
     }

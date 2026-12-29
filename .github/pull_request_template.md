@@ -39,12 +39,13 @@ left out on purpose.
 
 <!--
 CI builds the release binary, but it does not run the tests. The hk
-hooks check commit messages, formatting, and Clippy on your machine. List each check that you ran and its result,
-then list what stays unchecked and why (for example, Docker or Elixir is
+hooks check commit messages, formatting, Clippy, and, for a push that
+changes the hub, the hub checks on your machine. List each check that you
+ran and its result, then list what stays unchecked and why (for example, Docker or Elixir is
 not available). Run the checks for the parts that you changed:
 - Rust: `mise run fmt`, `mise run lint`, and `mise run test`, or
   `mise run check` for all local checks.
-- Hub (server/): `mise run server-test`.
+- Hub (server/): `mise run server-precommit`.
 - Hermes plugin: `mise run hermes-plugin-test`. Say if the adapter tests
   skipped because Hermes was not on PYTHONPATH.
 - Product features (features/): `mise run features`.

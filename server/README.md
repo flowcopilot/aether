@@ -120,6 +120,10 @@ To roll back:
 mise run server-test   # or: cd server && mix test
 ```
 
+`mise run server-precommit` (or `mix precommit`) also checks the lockfile,
+security advisories, formatting, and compiler warnings. The pre-push hook runs
+it when a push changes the hub. It needs network access.
+
 The tests use a temporary database file, which they delete at the end.
 
 ## Docker

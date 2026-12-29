@@ -9,6 +9,10 @@ defmodule AetherHub.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
+      aliases: aliases(),
+      # New releases wait a week before Hex resolves them. A locked release
+      # with a security advisory lifts the wait for its package.
+      hex: [cooldown: "7d"],
       releases: [aether_hub: [include_executables_for: [:unix]]]
     ]
   end
@@ -20,14 +24,33 @@ defmodule AetherHub.MixProject do
     ]
   end
 
+  def cli do
+    [preferred_envs: [precommit: :test]]
+  end
+
+  # Checks only: no step changes a tracked file.
+  defp aliases do
+    [
+      precommit: [
+        "deps.get --check-locked",
+        "deps.unlock --check-unused",
+        "hex.audit",
+        "format --check-formatted",
+        "compile --warnings-as-errors",
+        "test"
+      ]
+    ]
+  end
+
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
     [
       {:bandit, "~> 1.15"},
-      {:plug, "~> 1.20"},
-      {:ecto_sqlite3, "~> 0.27.0"}
+      {:plug, "~> 1.21"},
+      {:ecto_sqlite3, "~> 0.27.0"},
+      {:stream_data, "~> 1.4", only: [:dev, :test]}
     ]
   end
 end
