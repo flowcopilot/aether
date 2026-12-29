@@ -24,6 +24,14 @@ steps {
         check_list_files = "cargo fmt --all -- --check --files-with-diff"
         fix = "cargo fmt --all"
     }
+    // The formatter reads rules from the dependencies: run `mix deps.get` in
+    // server/ one time before the first commit.
+    ["mix-format"] {
+        dir = "server"
+        glob = List("**/*.ex", "**/*.exs")
+        check = "mix format --check-formatted {{files}}"
+        fix = "mix format {{files}}"
+    }
 
     // Tier 4: whitespace in every file, after the formatters.
     ["hygiene"] = new Group {

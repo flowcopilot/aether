@@ -27,12 +27,12 @@ Hermes plugin tests, and the TLA+ models. See
 features, two nodes on one machine, container proofs, and live Codex tests.
 
 `mise install` also installs the [hk](https://hk.jdx.dev/) git hooks from
-`hk.pkl`. Before each commit, they check for secrets, typos, Rust formatting,
-whitespace, and workflow mistakes, and fix what they can. Before each push,
-they also run Clippy, and `mise run server-precommit` when the push changes
+`hk.pkl`. Before each commit, they check for secrets, typos, Rust and Elixir
+formatting (run `mix deps.get` in `server/` first), whitespace, and workflow
+mistakes, and fix what they can. Before each push, they also run Clippy, and `mise run server-precommit` when the push changes
 the hub. That task checks the lockfile, security advisories, formatting,
 compiler warnings, and tests, and it needs network access.
-`hk check --all` runs the same checks on every file.
+`hk check --all` runs the commit checks on every file.
 
 ## Make a change
 
