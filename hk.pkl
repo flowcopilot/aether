@@ -55,6 +55,11 @@ hooks {
                 check = "cargo clippy --workspace --all-targets --quiet -- -D warnings"
                 fix = null
             }
+            // Runs only when the push changes the hub or its contract.
+            ["server-precommit"] {
+                glob = List("server/**", "protocol/hub/**", "features/hub/**")
+                check = "mise run server-precommit"
+            }
         }
     }
 }

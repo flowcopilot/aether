@@ -21,7 +21,7 @@ mise install
 mise run check
 ```
 
-`mise run check` runs formatting, Clippy, the Rust tests, the hub tests, the
+`mise run check` runs formatting, Clippy, the Rust tests, the hub checks, the
 Hermes plugin tests, and the TLA+ models. See
 [docs/development.md](docs/development.md) for the other checks: product
 features, two nodes on one machine, container proofs, and live Codex tests.
@@ -29,7 +29,10 @@ features, two nodes on one machine, container proofs, and live Codex tests.
 `mise install` also installs the [hk](https://hk.jdx.dev/) git hooks from
 `hk.pkl`. Before each commit, they check for secrets, typos, Rust formatting,
 whitespace, and workflow mistakes, and fix what they can. Before each push,
-they also run Clippy. `hk check --all` runs the same checks on every file.
+they also run Clippy, and `mise run server-precommit` when the push changes
+the hub. That task checks the lockfile, security advisories, formatting,
+compiler warnings, and tests, and it needs network access.
+`hk check --all` runs the same checks on every file.
 
 ## Make a change
 

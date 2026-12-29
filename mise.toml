@@ -57,6 +57,11 @@ description = "Run the hub server tests"
 dir = "server"
 run = "mix test"
 
+[tasks.server-precommit]
+description = "Run all hub server checks: lockfile, advisories, formatting, warnings and tests"
+dir = "server"
+run = "mix precommit"
+
 [tasks.hermes-plugin-test]
 description = "Run the Hermes plugin tests (the adapter tests need Hermes on PYTHONPATH)"
 run = "python3 -m unittest discover -s integrations/hermes-plugin/tests"
@@ -83,7 +88,7 @@ run = [
 
 [tasks.check]
 description = "Run all local checks"
-depends = ["fmt", "lint", "test", "build", "server-test", "hermes-plugin-test", "tla"]
+depends = ["fmt", "lint", "test", "build", "server-precommit", "hermes-plugin-test", "tla"]
 
 [tasks.proof]
 description = "Run the complete local proof check"
